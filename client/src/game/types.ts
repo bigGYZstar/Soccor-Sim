@@ -248,8 +248,12 @@ export interface Player {
   committedRunTarget: V | null; // Locked target position for committed run (null = no active run)
   committedRunTimer: number;    // Time remaining for committed run (0 = expired)
   // ★ v11.20.0: GK animation state for catch/punch/hold visuals
+  arm?:{side:number;pull:boolean;target:number;victim?:boolean};
+  grip?:number;
+  pulls?:number;
+  booked?:boolean;
   duelRest?:number;
-  motion?:{kind:"delay"|"slide"|"block"|"tackle"|"feint"|"stepover"|"cut";t:number;duration:number;dir:V;side:number;attack?:boolean;hit?:boolean};
+  motion?:{kind:"delay"|"slide"|"block"|"tackle"|"feint"|"stepover"|"cut";t:number;duration:number;dir:V;side:number;attack?:boolean;hit?:boolean;marker?:number;read?:boolean};
   keeper?: {lean:number; lift:number; low:number};
   gkAnimState: "none" | "catch" | "punch" | "hold";  // Current GK action animation
   gkAnimTimer: number;   // Remaining time for current GK animation
@@ -312,7 +316,7 @@ export interface ActionLogEntry {
   team: number;       // -1 = blue, 1 = red
   playerNum: number;  // Jersey number
   playerRole: string; // Role (GK/DEF/MID/FWD)
-  action: "pass" | "longPass" | "shot" | "dribble" | "tackle" | "intercept" | "goal" | "save" | "passReceive" | "dribbleSuccess" | "dribbleFail" | "turnover";
+  action: "pass" | "longPass" | "shot" | "dribble" | "tackle" | "intercept" | "goal" | "save" | "passReceive" | "dribbleSuccess" | "dribbleFail" | "turnover" | "foul";
   detail: string;     // Japanese commentary text
   targetNum?: number; // Target player number (for passes)
   success: boolean;   // Whether the action succeeded
@@ -384,6 +388,7 @@ export interface GoalReplay {
 }
 
 export interface State {
+  whistle?:{left:number;taker:number;spot:V};
   pl: Player[];
   ball: Ball;
   sL: number;
@@ -445,7 +450,7 @@ export interface State {
   aiDecisionDt: number;
   // ★ v9.11.0: Screen effects for dramatic moments (dribble breakthrough, goals)
   screenEffect: {
-    type: "none" | "dribbleSuccess" | "goal" | "save";
+    type: "none" | "foul" | "dribbleSuccess" | "goal" | "save";
     timer: number;      // Countdown timer (seconds)
     text: string;       // Big text to display
     playerNum: number;  // Player number involved

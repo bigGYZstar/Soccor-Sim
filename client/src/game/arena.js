@@ -155,6 +155,10 @@ export function createArena(canvas) {
       const o=joint(parent,x,y,z);o.scale.set(w,h,d);parts.push([batch,o,new T.Color(color)]);return o;
     }
     const trunk=joint(root,0,0,0);
+    const fabric=part(trunk,shirt,0,.28,-.13,.085,.075,.06);
+    const caution=new T.Mesh(box,basic({color:0xffd31b}));
+    caution.scale.set(.18,.245,.036);caution.position.set(.23,1.19,0);
+    root.add(caution);
     part(trunk,shirt,0,.29,0,.222,.355,.143);
     part(trunk,shirt,0,.24,0,.197,.39,.128,segments);
     part(trunk,shorts,0,.005,0,.196,.139,.137);
@@ -189,7 +193,7 @@ export function createArena(canvas) {
     });
     const badge=new T.Mesh(new T.PlaneGeometry(.245,.245),basic({map:number,transparent:true,alphaTest:.3}));
     badge.rotation.y=Math.PI;badge.position.set(0,.325,-.145);trunk.add(badge);scene.add(root);
-    return {root,trunk,head,limbs,parts,phase:p.idx,turn:0,pace:0};
+    return {root,trunk,head,limbs,parts,fabric,caution,phase:p.idx,turn:0,pace:0};
   }
   let last=0,mode=-1,w=0,h=0;
   const target=new T.Vector3(),eye=new T.Vector3(),focus=new T.Vector3();
@@ -210,7 +214,7 @@ export function createArena(canvas) {
     if(!frames.length||frames.at(-1).time!==live.time){
       const b=live.ball;
       frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
-        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,motion:p.motion,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
+        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,motion:p.motion,arm:p.arm,booked:p.booked,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
           pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
     }
     while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
@@ -294,7 +298,16 @@ export function createArena(canvas) {
         trunk.rotation.y+=.37*fake+.33*sign*(poke+slide);
         head.rotation.x-=.17*sprint+.19*guard+.17*block-.52*slide;
       }
-      const gaze=Math.atan2(b.pos.x-p.pos.x,p.pos.y-b.pos.y);
+      rig.caution.visible=!!p.booked;
+      rig.caution.rotation.y=-rig.turn+angle;
+      const marker=m?.attack && u<.46?st.pl[m.marker]:null;
+      const look=marker?.pos??b.pos;
+      const gaze=Math.atan2(look.x-p.pos.x,p.pos.y-look.y);
+      const hand=p.arm,other=hand&&st.pl[hand.target];
+      const grip=hand?.victim && hand.pull;
+      rig.fabric.scale.z=grip?.205:.06;
+      rig.fabric.position.z=grip?-.24:-.08;
+      if(grip){trunk.rotation.x-=.36;trunk.rotation.z+=hand.side*.18}
       head.rotation.x=-gait*.21+.1*kick;
       head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
       for(const {s,hip,knee,foot,arm,elbow} of limbs){
@@ -327,6 +340,13 @@ export function createArena(canvas) {
             foot.rotation.x+=.96*slide;
             arm.rotation.x+=((lead?1.35:-.81)-arm.rotation.x)*slide;
             arm.rotation.z+=s*.61*slide;
+          }
+          if(other && !hand.victim && s===hand.side){
+            const offset=wrapAngle(Math.atan2(other.pos.x-p.pos.x,p.pos.y-other.pos.y)-rig.turn);
+            arm.rotation.z=s*Math.min(1.45,Math.abs(offset)*.96);
+            arm.rotation.x=-1.18*Math.cos(offset);
+            elbow.rotation.x=hand.pull?-.68:-.35;
+            trunk.rotation.y+=offset*.13;
           }
           // Keep boots above turf during the drop to a slide.
           const h=hip.rotation.x,k=knee.rotation.x;

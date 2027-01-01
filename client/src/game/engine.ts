@@ -3450,16 +3450,107 @@ export function decideNoBall(st: State, idx: number) {
   }
 }
 
+// An arm across the running lane is distinct from a sustained pull from behind.
+function shoulder(st:State,dt:number){
+  const b=st.ball,a=b.owner===null?undefined:st.pl[b.owner];
+  let marker:Player|undefined,range=.91;
+  for(const d of st.pl){
+    if(st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(d.idx))continue;
+    d.arm=undefined;
+    if(!a||a.isGK||d.isGK||d.team===a.team||b.free||b.z>.35||
+       (d.motion&&d.motion.kind!=="delay"))continue;
+    const dist=vdist(d.pos,a.pos);
+    if(dist<range && vdot(d.face,vnorm(vsub(a.pos,d.pos)))>-.3){range=dist;marker=d}
+  }
+  for(const d of st.pl)if(d!==marker)d.grip=0;
+  if(!a||!marker)return;
+  const d=marker,r=vsub(a.pos,d.pos),front=-a.team*r.x;
+  const side=vdot(vperp(d.face),r)>0?1:-1;
+  const progress=-a.team*a.pos.x, speed=-a.team*a.vel.x;
+  const outside=progress<35 || Math.abs(a.pos.y)>21;
+  const losing=front>.14 && speed>2.8 && vdot(vsub(a.vel,d.vel),r)>.15;
+  if(!d.booked && outside && progress>-12 && b.holdT>.28 && (losing||d.grip)){
+    d.grip=(d.grip??0)+dt;
+    a.vel=vscl(a.vel,Math.exp(-dt*4));
+    if(d.grip>=.115){
+      triggerFoul(st,a.idx,d.idx);
+      return;
+    }
+  }else d.grip=0;
+  d.arm={side,pull:!!d.grip,target:a.idx};
+  if(d.grip)a.arm={side:-side,pull:true,target:d.idx,victim:true};
+}
+
 export function triggerFoul(st: State, fouledIdx: number, foulerIdx: number) {
-  // Foul logic - simplified for now
-  st.paused = true;
-  st.pauseT = PExt.foulPause;
-  st.flash = 0.8;
-  st.flashTxt = "FOUL";
+  const d=st.pl[foulerIdx],a=st.pl[fouledIdx],b=st.ball;
+  const cover=st.pl.some(q=>q!==d && !q.isGK && q.team===d.team &&
+    (!st.scenarioActiveIdxs || st.scenarioActiveIdxs.has(q.idx)) &&
+    (q.pos.x-a.pos.x)*d.team>0 && Math.abs(q.pos.y-a.pos.y)<5 && vdist(q.pos,a.pos)<10);
+  const yellow=(!cover && -a.team*a.pos.x>12 && -a.team*a.vel.x>2.4 && Math.abs(a.pos.y)<25) || (d.pulls??0)>0;
+  d.pulls=(d.pulls??0)+1;
+  if(yellow)d.booked=true;
+  const text=(yellow?"■ イエローカード ":"反則 ")+(d.cardName||"#"+d.num)+"　ユニフォームを引く";
+  st.screenEffect={type:"foul",timer:3.2,text,playerNum:d.num,team:d.team};
+  emitLog(st,{time:st.time,team:d.team,playerNum:d.num,playerRole:d.role,action:"foul",detail:text,success:false,excitement:yellow?2:1});
+  st.whistle={left:2.6,taker:a.idx,spot:pitchClamp(a.pos)};
+  for(const p of st.pl){
+    p.motion=undefined;p.arm=undefined;p.grip=0;p.vel=v(0,0);p.dt=0;
+  }
+  b.pos={...st.whistle.spot};b.z=b.vz=0;b.vel=v(0,0);b.shot=b.free=b.kickActive=false;b.owner=a.idx;
+}
+
+function restartFoul(st:State,dt:number){
+  const w=st.whistle!;
+  const a=st.pl[w.taker];
+  w.left-=dt;
+  for(const p of st.pl){
+    if(st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(p.idx))continue;
+    const r=vsub(p.pos,w.spot);
+    if(p.team!==a.team && vlen(r)<9.15 && !p.isGK){
+      const away=vlen(r)>.01?vnorm(r):v(p.team,0);
+      p.pos=pitchClamp(vmove(p.pos,vadd(w.spot,vscl(away,9.15)),dt*4));
+      p.face=vscl(away,-1);
+    }
+    if(p===a)p.pos=vmove(p.pos,vadd(w.spot,v(a.team*(w.left>.4?1.3:.28),0)),dt*3);
+    updatePlayerFeet(p,dt);
+  }
+  if(w.left>0)return;
+  st.whistle=undefined;
+  const target=st.pl.filter(p=>p.team===a.team && p!==a && !p.isGK &&
+    (!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(p.idx)) && !isOffside(st,p,a.pos))
+    .sort((p,q)=>vdist(p.pos,w.spot)-vdist(q.pos,w.spot))[0];
+  if(target)doPassTo(st,a.idx,target.idx);
+  else kick(st,a.idx,13,false,pitchClamp(vadd(w.spot,v(-a.team*10,0))));
+}
+
+// Resolve torso overlap after integrating everyone, without displacing the ball carrier.
+function separate(st:State){
+  const b=st.ball;
+  for(let i=0;i<st.pl.length;i++){
+    const p=st.pl[i];
+    if(p.isGK||p.motion?.kind==="slide"||(st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(i)))continue;
+    for(let j=i+1;j<st.pl.length;j++){
+      const q=st.pl[j];
+      const width=p.team===q.team?.98:.58;
+      if(Math.abs(p.pos.x-q.pos.x)>=width||Math.abs(p.pos.y-q.pos.y)>=width||
+         q.isGK||q.motion?.kind==="slide"||(st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(j)))continue;
+      const r=vsub(p.pos,q.pos),dist=vlen(r);
+      if(dist>=width)continue;
+      const n=dist<.001?v(0,1):vscl(r,1/dist);
+      const share=b.owner===i?0:b.owner===j?1:.5;
+      const push=vscl(n,Math.min(.09,width-dist));
+      const closing=vscl(n,Math.min(0,vdot(vsub(p.vel,q.vel),n)));
+      p.pos=pitchClamp(vadd(p.pos,vscl(push,share)));
+      q.pos=pitchClamp(vsub(q.pos,vscl(push,1-share)));
+      p.vel=vsub(p.vel,vscl(closing,share));
+      q.vel=vadd(q.vel,vscl(closing,1-share));
+    }
+  }
 }
 
 export function doKickOff(st: State, side?: number) {
-  for(const p of st.pl){p.motion=undefined;p.duelRest=0}
+  st.whistle=undefined;
+  for(const p of st.pl){p.motion=undefined;p.duelRest=0;p.arm=undefined;p.grip=0}
   if (side !== undefined) st.koSide = side;
   
   const ccR = P.centerCircleR;  // Center circle radius (9.15m)
@@ -4517,7 +4608,7 @@ function contest(st:State,dt:number){
       p.tgt=pitchClamp(vadd(intercept,vscl(toward,cushion)));
     }
   }
-  // Read both exits once. Commit to the selected lane through the plant and burst.
+  // Read the marker first, then reassess the exit at foot plant.
   if(!owner.motion && !owner.duelRest && b.holdT>.32 && Math.abs(owner.pos.y)>17 &&
       -owner.team*owner.pos.x>-8 && -owner.team*owner.pos.x<49 && inControl(b,owner) && exposed<.78 && goalSide>0 && confronting(owner,p)){
     const f=v(-owner.team,0),normal=vperp(f);
@@ -4530,10 +4621,27 @@ function contest(st:State,dt:number){
     };
     const left=room(1),right=room(-1);
     if(Math.max(left,right)<1.65)return;
-    const side=left>right?1:-1;
-    const kind=gap<1.5 || vlen(owner.vel)>6?"cut":owner.footParams.ballControl>=8 && vlen(owner.vel)<4.8 && gap>1.85?"stepover":"feint";
-    owner.motion={kind,attack:true,t:0,duration:kind==="cut"?.76:1.12,dir:f,side};
-    owner.duelRest=2.3;
+    const shift=vdot(normal,p.vel),offset=vdot(normal,vsub(p.pos,owner.pos));
+    const closing=-vdot(f,p.vel);
+    const lean=offset+.38*shift;
+    const opposite=lean>0?-1:1;
+    if(Math.abs(offset)>1.12 && Math.abs(shift)<.8)return;
+    const openSide=opposite>0?left:right;
+    // Crossing our path from the far shoulder is different from already
+    // stepping past the ball. Sell the first direction while the marker closes.
+    const crossing=shift*offset<0 && Math.abs(offset)>1 && gap>2 && closing>0;
+    const committed=(!crossing && Math.abs(shift)>2.1) || closing>3.6 || p.motion?.kind==="tackle";
+    if(committed && openSide<1.65)return;
+    const side=crossing && (shift>0?right:left)>1.65 ? -Math.sign(shift) :
+      (committed || (Math.abs(shift)>.45 && openSide>=1.65))?opposite:left>right?1:-1;
+    const square=Math.abs(offset)<.42 && Math.abs(shift)<.48 && Math.abs(closing)<.85 &&
+      vdot(p.face,f)<-.88 && Math.min(left,right)>2 && Math.abs(left-right)<.85;
+    const scissors=square && owner.footParams.ballControl>=9 && vlen(owner.vel)<2.35 &&
+      gap>1.85 && gap<2.5 && exposed<.53 && b.holdT>.38;
+    if(!scissors && !committed && closing<.1 && Math.abs(shift)<.3)return;
+    const kind=scissors?"stepover":committed || gap<1.25 || vlen(owner.vel)>6.8?"cut":"feint";
+    owner.motion={kind,marker:p.idx,attack:true,t:0,duration:kind==="cut"?.68:.93,dir:f,side};
+    owner.duelRest=3.2;
     st.stats.dribbleAttempts[owner.team===-1?'blue':'red']++;
     const ps=st.stats.playerStats[owner.idx];if(ps)ps.dribbles++;
     logDribbleAttempt(st,owner);
@@ -4544,6 +4652,22 @@ function playMotion(st:State,p:Player){
   const m=p.motion;if(!m || m.kind==="delay")return;
   const u=m.t/m.duration,b=st.ball;
   if(m.attack){
+    const marker=m.marker===undefined?undefined:st.pl[m.marker];
+    if(!marker || b.owner!==p.idx){p.motion=undefined;p.dt=0;return}
+    const relative=vsub(marker.pos,p.pos);
+    if(u<.36 && (vdot(relative,m.dir)<.25 || vlen(relative)>2.95)){
+      p.motion=undefined;p.dt=0;return;
+    }
+    // A defender who bites early ends the fake immediately.
+    const lateral=vperp(m.dir),weight=vdot(lateral,vadd(relative,vscl(marker.vel,.32)));
+    if(!m.read && m.kind!=="cut" && u>.12 && (Math.abs(weight)>.65 || u>=.32)){
+      const exit=Math.abs(weight)>.3?(weight>0?-1:1):m.side;
+      const target=vadd(p.pos,vadd(vscl(m.dir,2.7),vscl(lateral,2.2*exit)));
+      if(Math.abs(target.y)>33 || st.pl.some(q=>q.team!==p.team && q!==marker && vdist(q.pos,target)<1.6)){
+        p.motion=undefined;p.dt=0;return;
+      }
+      p.motion={...m,side:exit,read:true,t:.34*m.duration};
+    }
     const plant=m.kind==="cut"?0:.34;
     const across=u<plant?-.55:u<.68?1.15:.24;
     p.act="dribble";
@@ -4722,11 +4846,12 @@ export function update(st: State, dt: number) {
     }
   }
   
+  if(st.whistle){restartFoul(st,dt);return}
   // ★ v11.16.0: Set piece animation system (replaces static pause)
   // Phases: walk -> setup -> windup -> kick -> done
   // All timers use dt (speedMul-scaled), so V.FAST = fast animations
   if (st.setPieceRestart) {
-    for(const p of st.pl)p.motion=undefined;
+    for(const p of st.pl){p.motion=undefined;p.arm=undefined;p.grip=0}
     const sp = st.setPieceRestart;
     sp.timer += dt;
     
@@ -5143,6 +5268,8 @@ export function update(st: State, dt: number) {
     }
   }
   
+  shoulder(st,dt);
+  if(st.whistle)return;
   contest(st,dt);
   for(const p of st.pl)if(p.motion && (!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(p.idx)))playMotion(st,p);
   for (const i of evalOrder) {
@@ -5830,7 +5957,22 @@ export function update(st: State, dt: number) {
         }
         if (vlen(desiredVel)>maxSpeedEff) desiredVel=vscl(vnorm(desiredVel),maxSpeedEff);
       } else {
-        desiredVel = vscl(vnorm(desired), maxSpeedEff);
+        const off=p.idx!==b.owner && !m;
+        const pace=off?Math.min(maxSpeedEff,dist*2.4,Math.sqrt(2*acc*dist)):maxSpeedEff;
+        desiredVel=vscl(vnorm(desired),pace);
+        if(off){
+          for(const q of st.pl){
+            if(q===p||q.team!==p.team||q.isGK||Math.abs(q.pos.x-p.pos.x)>4 ||
+               (st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(q.idx)))continue;
+            const delta=vsub(p.pos,q.pos),future=vadd(delta,vscl(vsub(p.vel,q.vel),.32));
+            if(vlen(future)<1.9 && vlen(delta)<4){
+              const normal=vperp(vnorm(desired));
+              const sign=vdot(delta,normal)>0?1:-1;
+              desiredVel=vadd(desiredVel,vscl(normal,sign*(1.9-vlen(future))*1.4));
+            }
+          }
+          if(vlen(desiredVel)>maxSpeedEff)desiredVel=vscl(vnorm(desiredVel),maxSpeedEff);
+        }
       }
     }
     
@@ -5867,6 +6009,9 @@ export function update(st: State, dt: number) {
       const look = vnorm(vsub(b.pos,p.pos));
       p.face = curSpeed<2 || vdist(b.pos,p.pos)<3 ? look :
         vnorm(vlerp(vnorm(p.vel),look,.35));
+    } else if(p.idx!==b.owner && curSpeed<1.8 && dist<2.3){
+      const look=vnorm(vsub(b.pos,p.pos));
+      p.face=vnorm(vlerp(p.face,look,Math.min(1,dt*7)));
     } else if (vlen(p.vel) > 0.1) {
       p.face = vnorm(p.vel);
     }
@@ -5874,5 +6019,11 @@ export function update(st: State, dt: number) {
     // ★ v8.9.0: Update foot positions every frame
     updatePlayerFeet(p, dt);
     if(p.motion?.attack && !inControl(b,p)){p.motion=undefined;p.dt=0}
+  }
+  separate(st);
+  for(const p of st.pl){
+    if(p.arm && (b.free || b.owner!==(p.arm.victim?p.idx:p.arm.target))){
+      p.arm=undefined;p.grip=0;
+    }
   }
 }
