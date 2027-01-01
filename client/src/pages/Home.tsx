@@ -1,4 +1,4 @@
-import { stadium } from '../game/stadium';
+import { createArena } from '../game/arena.js';
 import { SPEED_MULTIPLIERS } from '../game/types';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useLocation } from 'wouter';
@@ -1560,7 +1560,9 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
   const reqRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
   const [speed, setSpeed] = useState<SpeedMode>("REAL");
-  const camera = useRef({x:0,y:0,mode:0,last:0});
+  const fieldRef = useRef<HTMLCanvasElement>(null);
+  const camera = useRef({mode:0,angle:0,zoom:1});
+  const pointers = useRef(new Map<number,{x:number,y:number}>());
   const [view,setView] = useState(0);
   const [showResult, setShowResult] = useState(false);
   const resultShownRef = useRef(false);
@@ -1627,8 +1629,24 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
     onResize();
 
     let budget = 0;
-    const draw = (ctx:CanvasRenderingContext2D, canvas:HTMLCanvasElement, state:State) =>
-      camera.current.mode===2 ? render(ctx,canvas,state) : stadium(ctx,canvas,state,camera.current);
+    const field = fieldRef.current!;
+    let arena: ReturnType<typeof createArena> | undefined;
+    try { arena = createArena(field); } catch (err) { console.warn(err); camera.current.mode=4; setView(4); }
+    const draw = (ctx:CanvasRenderingContext2D, canvas:HTMLCanvasElement, state:State) => {
+      const {mode,zoom,angle}=camera.current;
+      if(!arena || mode===4){render(ctx,canvas,state);return}
+      arena.draw(state,mode,zoom,angle);
+      const w=canvas.clientWidth,h=canvas.clientHeight;
+      ctx.clearRect(0,0,w,h);ctx.save();ctx.translate(w/2,14);
+      ctx.fillStyle='#07192cee';ctx.fillRect(-127,0,254,36);
+      ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='bold 15px monospace';
+      ctx.fillStyle='#fff';ctx.fillText('BLU  '+state.scoreBlue+' – '+state.scoreRed+'  RED',-48,18);
+      const t=Math.floor(state.matchClock*60+.00001);
+      ctx.fillStyle='#c9ff62';ctx.fillText((state.half===1?'前 ':'後 ')+String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'),75,18);
+      const msg=state.halftimeShow?'HALF TIME':state.kickoffReady?'KICK OFF':state.screenEffect.timer>0?state.screenEffect.text:'';
+      if(msg){ctx.fillStyle='#07192ccc';ctx.fillRect(-100,42,200,32);ctx.fillStyle='#fff';ctx.fillText(msg,0,58,195)}
+      ctx.restore();
+    };
     const loop = (t: number) => {
       if (!lastTimeRef.current) lastTimeRef.current = t;
       const elapsed = (t - lastTimeRef.current) / 1000;
@@ -1917,6 +1935,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
     reqRef.current = requestAnimationFrame(loop);
 
     return () => {
+      arena?.dispose();
       cancelAnimationFrame(reqRef.current);
       window.removeEventListener('resize', onResize);
     };
@@ -1933,17 +1952,29 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
       overflow: "hidden",
       position: "relative",
     }}>
-      <canvas 
+      <canvas ref={fieldRef} style={{position:'absolute',inset:0,width:'100%',height:'100%',visibility:view===4?'hidden':'visible'}}/>
+      <canvas
+        onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);pointers.current.set(e.pointerId,{x:e.clientX,y:e.clientY})}}
+        onPointerUp={e=>{pointers.current.delete(e.pointerId)}}
+        onPointerCancel={e=>{pointers.current.delete(e.pointerId)}}
+        onPointerMove={e=>{
+          const ps=pointers.current,old=ps.get(e.pointerId);if(!old)return;
+          const gap=()=>{const [a,b]=Array.from(ps.values());return Math.hypot(a.x-b.x,a.y-b.y)};
+          const before=ps.size===2?gap():0;
+          ps.set(e.pointerId,{x:e.clientX,y:e.clientY});
+          if(before)camera.current.zoom=Math.max(.63,Math.min(1.45,camera.current.zoom*before/Math.max(1,gap())));
+          else camera.current.angle-=(e.clientX-old.x)*.007;
+        }}
         ref={cvsRef}
         style={{ 
           display: "block", 
-          background: "#0a0a10", 
+          position:"relative", background:"transparent", 
           touchAction: "none" 
         }}
       />
       <button style={{position:'absolute',right:10,top:window.innerWidth<480?60:16,background:'#0b1929dd',color:'white',padding:'7px 12px',borderRadius:6,fontSize:13}}
-        onClick={()=>{camera.current.mode=(view+1)%3;setView(camera.current.mode);}}>
-        {['3D 追尾','3D 全景','2D 戦術'][view]} ⇄
+        onClick={()=>{camera.current={mode:(view+1)%5,angle:0,zoom:1};setView(camera.current.mode);}}>
+        {['3D 追尾','3D 中継','3D ピッチ','3D 全景','2D 戦術'][view]} ⇄
       </button>
       {/* Bottom control bar */}
       <div style={{
