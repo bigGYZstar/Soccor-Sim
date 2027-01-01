@@ -228,6 +228,7 @@ export interface Player {
     curveAccuracy: number;   // Multiplier for curve control (0.5=wild, 1.0=normal, 1.5=precise) - affects how predictably the ball curves
     technique: number;       // Multiplier for short pass curve/placement (0.5=basic, 1.0=normal, 1.5=technical) - high technique = curved short passes that bend to teammate's feet
   };
+  strike?: { time: number; direction: V; foot: FootSide; power: number; inside: boolean };
   jumpY: number;
   turnDebt: number;  // 0-1, turning inertia penalty
   staminaShort: number;  // 0-1, short-term stamina

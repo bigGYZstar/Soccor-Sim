@@ -2,8 +2,9 @@ import * as T from 'three';
 
 // World units are metres. Local forward is +Z; pitch Y maps to world -Z.
 export function createArena(canvas) {
-  const context=canvas.getContext('webgl2',{antialias:true,alpha:false,powerPreference:'high-performance'});
-  const renderer=context?new T.WebGLRenderer({canvas,context,antialias:true,alpha:false}):software(canvas);
+  canvas.style.imageRendering='pixelated';
+  const context=canvas.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+  const renderer=context?new T.WebGLRenderer({canvas,context,antialias:false,alpha:false}):software(canvas);
   const scene=new T.Scene(), camera=new T.PerspectiveCamera(39,1,.12,360);
   scene.background=new T.Color(0xb2d7ef);
   scene.fog=new T.FogExp2(0xbad6e9,.0036);
@@ -18,7 +19,7 @@ export function createArena(canvas) {
     const t=new T.CanvasTexture(el);t.colorSpace=T.SRGBColorSpace;t.anisotropy=4;return t;
   }
   const basic=options=>new T.MeshBasicMaterial(options);
-  const box=new T.BoxGeometry(), sphere=new T.SphereGeometry(1,12,9);
+  const box=new T.BoxGeometry(), sphere=new T.SphereGeometry(1,8,6);
   function mesh(geo,mat,x,y,z){
     const m=new T.Mesh(geo,mat);m.position.set(x,y,z);scene.add(m);return m;
   }
@@ -30,10 +31,10 @@ export function createArena(canvas) {
     c.fillStyle='#367434';c.fillRect(0,0,w,h);
     c.translate(w/2,h/2);c.scale(25,25);
     for(let i=0;i<20;i++){
-      c.fillStyle=i%2?'#45883c':'#519341';c.fillRect((i-10)*5.25,-34,5.26,68);
+      c.fillStyle=i%2?'#368445':'#45954a';c.fillRect((i-10)*5.25,-34,5.26,68);
     }
-    for(let i=0;i<165000;i++){
-      c.fillStyle=rand()<.5?'#ffe95e17':'#0a271323';c.fillRect(rand()*122-61,rand()*82-41,.045+rand()*.11,.04);
+    for(let i=0;i<85000;i++){
+      c.fillStyle=rand()<.5?'#ffe95e17':'#0a271323';c.fillRect(rand()*122-61,rand()*82-41,.08+rand()*.13,.08);
     }
     c.lineWidth=.13;c.strokeStyle='#faffef';c.fillStyle='#fff';
     function circle(x,y,r,a=0,b=6.284){c.beginPath();c.arc(x,y,r,a,b);c.stroke()}
@@ -115,7 +116,7 @@ export function createArena(canvas) {
   scene.add(beams);
   // Batch all articulated bodies into two draws, including boots and sleeves.
   const bodies=new T.InstancedMesh(sphere,new T.MeshLambertMaterial(),900);
-  const segments=new T.InstancedMesh(new T.CylinderGeometry(.87,1,1,10),new T.MeshLambertMaterial(),500);
+  const segments=new T.InstancedMesh(new T.CylinderGeometry(.87,1,1,8),new T.MeshLambertMaterial(),500);
   const shadowMap=texture(64,64,c=>{
     const g=c.createRadialGradient(32,32,0,32,32,32);g.addColorStop(0,'#030c10bb');g.addColorStop(.65,'#030c1080');g.addColorStop(1,'#030c1000');
     c.fillStyle=g;c.fillRect(0,0,64,64);
@@ -188,11 +189,30 @@ export function createArena(canvas) {
     tmp.rotation.set(-Math.PI/2,0,.6);tmp.scale.set(size+offset*1.25,size*.69,1);
     tmp.updateMatrix();shadows.setMatrixAt(shadows.count++,tmp.matrix);
   }
-  function draw(st,view=0,zoom=1,angle=0){
+  // Delay only the visual pose stream. This makes the actual decision available
+  // before contact without changing the simulation clock or anticipating AI input.
+  const frames=[];
+  const wrapAngle=x=>Math.atan2(Math.sin(x),Math.cos(x));
+  function ease(x){x=Math.min(1,Math.max(0,x));return x*x*(3-2*x)}
+  function present(live){
+    const prev=frames.at(-1);
+    if(prev&&(live.time<prev.time||live.half!==prev.half||live.time-prev.time>.03||
+       live.kickoffReady||live.halftimeShow||live.over))frames.length=0;
+    if(!frames.length||frames.at(-1).time!==live.time){
+      const b=live.ball;
+      frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
+        pl:live.pl.map(p=>({idx:p.idx,num:p.num,isBlue:p.isBlue,isGK:p.isGK,
+          pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
+    }
+    while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
+    return frames[0];
+  }
+  function draw(live,view=0,zoom=1,angle=0){
+    const st=present(live);
     const width=canvas.clientWidth,height=canvas.clientHeight;
     if(!width||!height)return;
     if(w!==width||h!==height){
-      w=width;h=height;renderer.setPixelRatio(Math.min(1.6,devicePixelRatio,Math.sqrt(2350000/(w*h))));
+      w=width;h=height;renderer.setPixelRatio(Math.min(1,devicePixelRatio,Math.sqrt(272000/(w*h))));
       renderer.setSize(w,h,false);camera.aspect=w/h;
     }
     const b=st.ball,dt=Math.min(.1,Math.max(0,(st.time-last)*22.5));last=st.time;
@@ -204,24 +224,48 @@ export function createArena(canvas) {
       rig.pace+=(speed-rig.pace)*(1-Math.exp(-dt*14));
       const run=Math.min(1,rig.pace/6.4);
       rig.phase+=dt*(6+run*8)*Math.min(1,rig.pace*2);
-      const face=Math.atan2(p.face.x,-p.face.y),delta=face-rig.turn;
-      rig.turn+=Math.atan2(Math.sin(delta),Math.cos(delta))*(mode<0?1:1-Math.exp(-dt*16));
-      const age=(st.time-b.lastKickTime)*22.5;
-      const kick=b.lastKickerIdx===p.idx&&b.kickSeq>0&&age>=0&&age<.37?Math.sin(Math.PI*(.26+.74*age/.37)):0;
+      const future=live.pl[p.idx].strike;
+      const shot=future&&future.time<=st.time+.245/22.5?future:p.strike;
+      const age=shot?(st.time-shot.time)*22.5:1;
+      const prepare=ease((age+.23)/.22),recover=ease((age-.1)/.29);
+      const weight=shot?prepare*(1-recover):0;
+      const side=shot?.foot==='L'?1:-1;
+      const power=shot?.power??0;
+      const face=Math.atan2(p.face.x,-p.face.y);
+      const heading=shot?Math.atan2(shot.direction.x,-shot.direction.y):face;
+      const step=wrapAngle(face-rig.turn);
+      const normal=rig.turn+step*(mode<0?1:1-Math.exp(-dt*12));
+      // Turn on the short arc. Hold the pelvis in line through impact.
+      if(shot&&age<0){
+        if(rig.preparing!==shot.time){
+          rig.preparing=shot.time;
+          rig.start=rig.turn;
+        }
+        rig.turn=rig.start+wrapAngle(heading-rig.start)*prepare;
+      }else rig.turn=normal+wrapAngle(heading-normal)*weight;
+      const wind=ease((age+.23)/.12)*(1-ease((age+.11)/.11));
+      const follow=ease(age/.115)*(1-ease((age-.115)/.275));
+      const kick=shot?Math.max(wind,weight,follow):0;
       const jump=Math.max(0,p.jumpY||0);
-      root.position.set(p.pos.x,.953+run*(.067*Math.sin(rig.phase)**2-.057)+jump,-p.pos.y);
+      const gait=run*(1-kick);
+      root.position.set(p.pos.x,.953+gait*(.067*Math.sin(rig.phase)**2-.057)-kick*.024+jump,-p.pos.y);
       root.rotation.y=rig.turn;
-      trunk.rotation.set(.07+run*.24-kick*.14,Math.sin(rig.phase)*run*.2,Math.cos(rig.phase)*run*.052);
-      head.rotation.x=-run*.23;head.rotation.y=.31*Math.sin(rig.phase*.48);
+      trunk.rotation.set(.07+gait*.24+kick*.09,Math.sin(rig.phase)*gait*.2+
+        side*(wind*.38-follow*.28),Math.cos(rig.phase)*gait*.05-side*kick*.105);
+      const gaze=Math.atan2(b.pos.x-p.pos.x,p.pos.y-b.pos.y);
+      head.rotation.x=-gait*.21+.1*kick;
+      head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
       for(const {s,hip,knee,foot,arm,elbow} of limbs){
         const swing=s*Math.sin(rig.phase),bend=Math.max(0,s*Math.cos(rig.phase));
-        const hit=(b.kickFoot==='L'?1:-1)===s?kick:0;
-        hip.rotation.x=-.11+run*(.73*swing-.22)-hit*1.16;
-        knee.rotation.x=.19+run*(.14+1.13*bend)*(1-hit);
-        foot.rotation.x=-.1-run*.25*swing;
-        arm.rotation.z=s*(.15+run*.1+kick*.54);
-        arm.rotation.x=.18-run*.76*swing+s*kick*.4;
-        elbow.rotation.x=-.33-run*.87;
+        const active=s===side;
+        const hipAngle=active?-.37+wind*(.62+.27*power)-follow*(.37+.62*power):-.18;
+        hip.rotation.x=(-.11+run*(.73*swing-.22))*(1-kick)+kick*hipAngle;
+        knee.rotation.x=(.19+run*(.14+1.13*bend))*(1-kick)+kick*(active?.19+wind*.94:.37);
+        foot.rotation.x=(-.1-run*.25*swing)*(1-kick)+kick*(active?.13:-.19);
+        foot.rotation.y=active&&shot?.inside?side*.68*weight:0;
+        arm.rotation.z=s*(.15+gait*.1+kick*(active?.28:.61));
+        arm.rotation.x=.18-gait*.76*swing+(active?1:-1)*(follow-wind)*.55;
+        elbow.rotation.x=-.33-gait*.87-kick*.31;
       }
       root.updateMatrixWorld(true);
       for(const [batch,o,color] of parts){
@@ -229,9 +273,17 @@ export function createArena(canvas) {
       }
       shade(p.pos.x,-p.pos.y,.67,1.02);
     }
-    ball.position.set(b.pos.x,.123+Math.max(0,b.z||0),-b.pos.y);
+    let bx=b.pos.x,by=b.pos.y;
+    const next=b.owner==null?null:live.pl[b.owner].strike;
+    if(next&&next.time>st.time){
+      const p=st.pl[b.owner],d=next.direction,side=next.foot==='L'?1:-1;
+      const settle=ease(1-(next.time-st.time)*22.5/.17);
+      bx+=(p.pos.x+.35*d.x-.15*side*d.y-bx)*settle;
+      by+=(p.pos.y+.35*d.y+.15*side*d.x-by)*settle;
+    }
+    ball.position.set(bx,.123+Math.max(0,b.z||0),-by);
     ball.rotation.x-=dt*b.vel.y*8;ball.rotation.z-=dt*b.vel.x*8;
-    shade(b.pos.x,-b.pos.y,.34,0);
+    shade(bx,-by,.34,0);
     for(const batch of [bodies,segments,shadows]){
       batch.instanceMatrix.needsUpdate=true;if(batch.instanceColor)batch.instanceColor.needsUpdate=true;
     }
@@ -326,7 +378,7 @@ function software(canvas){
     }
   }
   return {setPixelRatio(){},dispose(){},setSize(W,H){
-    const scale=Math.min(1,Math.sqrt(460000/(W*H)));
+    const scale=Math.min(1,Math.sqrt(272000/(W*H)));
     w=canvas.width=Math.round(W*scale);h=canvas.height=Math.round(H*scale);
     frame=c.createImageData(w,h);colors=frame.data;depth=new Float32Array(w*h);
   },render(scene,camera){

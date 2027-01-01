@@ -309,6 +309,7 @@ export function mkPlayers(blueFormation: FormationId = "4-4-2", redFormation: Fo
   }
   // v9.5.0: Configure #10 players as ambidextrous (both feet equally skilled)
   for (const p of pl) {
+    if (["LB","LWB","LM","LW","LCB"].includes(p.posLabel)) p.footParams.dominantFoot = "L";
     if (p.num === 10) {
       p.footParams.weakFootFreq = 8;      // 80% chance to use weak foot when it's closer
       p.footParams.weakFootAccuracy = 8;  // 80% accuracy with weak foot
@@ -758,8 +759,8 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   const dir = vnorm(vsub(finalTarget, kicker.pos));
   
   // ★ v8.9.0: Reset ball position to the actual foot that kicked it
-  const kickingFoot = usedFoot === "L" ? kicker.leftFoot : kicker.rightFoot;
-  b.pos = vadd(kickingFoot.pos, vscl(dir, 0.15));
+  const contact = calcFootPositions(kicker.pos, dir);
+  b.pos = vadd(usedFoot === "L" ? contact.left : contact.right, vscl(dir, 0.15));
   
   st.trail = { start: kicker.pos, end: finalTarget, shot, longPass: isLong, t: PExt.trailDuration };
   
@@ -928,6 +929,8 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   // ★ v11.29.0: Strong shots (run-up + high speed) get larger, longer swing animation
   const kickFoot = usedFoot === "L" ? kicker.leftFoot : kicker.rightFoot;
   const shotPower = shot ? Math.min(finalSpd / 30.0, 1.0) : 0.3; // 0..1 power scale
+  kicker.strike = {time: st.time, direction: {...dir}, foot: usedFoot,
+    power: shot ? shotPower : isLong ? .65 : .3, inside: b.kickStyle === "inside"};
   const swingDurationMul = shot ? (0.8 + shotPower * 0.8) : 1.0; // Strong shot: up to 1.6x longer
   const swingDistMul = shot ? (0.8 + shotPower * 0.7) : 1.0;     // Strong shot: up to 1.5x wider
   kickFoot.animTimer = PExt.footKickSwingDuration * swingDurationMul;
@@ -5756,8 +5759,10 @@ export function update(st: State, dt: number) {
       p.vel = vscl(p.vel, 0.5);
     }
     
-    // Update face direction
-    if (vlen(p.vel) > 0.1) {
+    // Keep the contact heading through the follow-through, including lateral passes.
+    if (p.strike && (st.time - p.strike.time) * 22.5 < .15) {
+      p.face = {...p.strike.direction};
+    } else if (vlen(p.vel) > 0.1) {
       p.face = vnorm(p.vel);
     }
     
