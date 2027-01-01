@@ -657,6 +657,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   grounded(ball);
   if(reason==="pickup"&&touchHeight>0)ball.z=touchHeight;
   ball.intendedReceiverIdx=null;
+  if(ball.owner!==null && pl[ball.owner].motion?.attack)pl[ball.owner].motion=undefined;
   ball.owner = idx; ball.free = false; ball.shot = false;
   // Preserve the actual first touch, then settle toward a foot over several ticks.
   if(reason==="setpiece" || vdist(ball.pos,pl[idx].pos)>1.6)ball.pos={...pl[idx].pos};
@@ -678,6 +679,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
 export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, tgt: V, isLong: boolean = false, customErr?: number) {
   const b = st.ball;
   const kicker = st.pl[kickerIdx];
+  if(kicker.motion?.attack)kicker.motion=undefined;
   const handRelease=kicker.isGK&&b.owner===kickerIdx&&b.z>.65;
   if (kicker.isGK) {
     kicker.gkAnimState="none"; kicker.gkAnimTimer=0;
@@ -1238,6 +1240,49 @@ function spaceAhead(st: State, p: Player): number {
   return minBlockDist;
 }
 
+// Inspect the running corridor, including defenders tracking across it.
+function runningLane(st:State,p:Player){
+  const forward=v(-p.team,0);
+  let room=PExt.pitchHalfW+p.team*p.pos.x,near=Infinity;
+  for(const q of st.pl){
+    if(q.team===p.team || (st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(q.idx)))continue;
+    const r=vsub(q.pos,p.pos),x=vdot(r,forward);
+    near=Math.min(near,vlen(r));
+    if(x<=0||x>13)continue;
+    const ahead=vadd(r,vscl(q.vel,Math.min(.45,x/9)));
+    if(Math.min(Math.abs(r.y),Math.abs(ahead.y))<2.15 || r.y*ahead.y<0)
+      room=Math.min(room,x,vdot(ahead,forward));
+  }
+  return {near,room};
+}
+
+function canRecycle(st:State,p:Player,q:Player){
+  const loss=(q.pos.x-p.pos.x)*p.team;
+  if(p.isGK || loss<=1)return true;
+  const {near,room}=runningLane(st,p);
+  // A cutback into the box is an attacking pass.
+  if(-p.team*p.pos.x>37 && Math.abs(q.pos.y)+4<Math.abs(p.pos.y) && loss<11)return true;
+  if(near>3.5 && (room>5 || loss>5))return false;
+  if(loss>(near<2.4?24:13) || (q.isGK && near>3.5))return false;
+  const lane=vsub(q.pos,p.pos),len2=vdot(lane,lane);
+  return !st.pl.some(d=>{
+    if(d.team===p.team || (st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(d.idx)))return false;
+    const rel=vsub(d.pos,p.pos),t=vdot(rel,lane)/len2;
+    return vdist(d.pos,q.pos)<2 || (t>.06&&t<1&&vdist(rel,vscl(lane,t))<1.15);
+  });
+}
+
+function inControl(b:Ball,p:Player){
+  return !b.free && b.owner===p.idx && b.z<.28 && vdist(b.pos,p.pos)<1.02;
+}
+
+function confronting(p:Player,d:Player){
+  const r=vsub(d.pos,p.pos),dist=vlen(r);
+  return !d.isGK && d.team!==p.team && dist<2.85 && dist>.82 &&
+    -p.team*r.x>dist*.61 && vdot(r,p.face)>dist*.5 &&
+    vdot(d.face,r)<-.12*dist && d.motion?.kind!=="slide";
+}
+
 export function bestPass(st: State, idx: number, relaxed: boolean = false): number | null {
   const me = st.pl[idx];
   let bestIdx = -1, bestScore = -999;
@@ -1260,6 +1305,7 @@ export function bestPass(st: State, idx: number, relaxed: boolean = false): numb
   for (let i = 0; i < st.pl.length; i++) {
     if (st.pl[i].team !== me.team || i === idx) continue;
     const tm = st.pl[i];
+    if(!canRecycle(st,me,tm))continue;
     const dist = vdist(me.pos, tm.pos);
     // ★ v9.8.0: Minimum 4m to prevent micro-passes that kicker re-intercepts
     if (dist < 4.0 || dist > 35.0) continue;
@@ -1410,22 +1456,11 @@ export function bestPass(st: State, idx: number, relaxed: boolean = false): numb
       }
     }
     
-    // ★ v9.9.0: Back-pass evaluation - more nuanced, allows DEF buildup
-    if (isBackward) {
-      if (underPressure) {
-        // Under pressure: back-pass to open teammate is a smart escape
-        score += recvOpenness * 5.0 + 5.0;
-      } else if (tm.role === "DEF" || tm.isGK) {
-        // ★ v9.10.0: Backpass to DEF/GK is a natural part of buildup
-        // Even without pressure, recycling to DEF is smart play
-        score += recvOpenness > 0.2 ? 5.0 : 1.0;
-      } else if (recvOpenness > 0.5) {
-        score += PExt.backPassMinScore;
-      } else {
-        score -= 3.0;
-      }
+    if(isBackward){
+      score-=Math.min(14,-gp*.65)+(tm.isGK?5:0);
+      if(closestEnemyToPasser<2.5 && !isBlocked)score+=recvOpenness*4;
     }
-    
+
     if (score > bestScore) { bestScore = score; bestIdx = i; }
   }
   
@@ -1443,6 +1478,7 @@ function findBackpassTarget(st: State, idx: number): number | null {
   for (let i = 0; i < st.pl.length; i++) {
     if (st.pl[i].team !== me.team || i === idx) continue;
     const tm = st.pl[i];
+    if(!canRecycle(st,me,tm))continue;
     // Only consider DEF and GK as backpass targets
     if (tm.role !== "DEF" && !tm.isGK) continue;
     const dist = vdist(me.pos, tm.pos);
@@ -1470,6 +1506,7 @@ export function bestLongPass(st: State, idx: number): number | null {
   for (let i = 0; i < st.pl.length; i++) {
     if (st.pl[i].team !== me.team || i === idx) continue;
     const tm = st.pl[i];
+    if(!canRecycle(st,me,tm))continue;
     const dist = vdist(me.pos, tm.pos);
     // ★ v9.15.0: Reduced minimum distance to 14m for lofted passes
     if (dist < 14.0 || dist > PExt.longPassMaxDist) continue;
@@ -2128,50 +2165,25 @@ export function decideHasBall(st: State, idx: number) {
     }
   }
 
-  // With room, use the first touch to open up before choosing a pass.
-  // Immediate attempts remain possible under pressure and inside the box.
-  if(!me.isGK && st.ball.holdT<1.05 && vdist(me.pos,gc)>17){
-    const open=st.pl.every(q=>q.team===me.team || vdist(q.pos,me.pos)>3.6);
-    if(open){
-      const ahead=vnorm(vsub(gc,me.pos));
-      me.tgt=pitchClamp(vadd(me.pos,vscl(ahead,2.1)));
-      me.act="carry";me.face=ahead;
-      return;
-    }
-  }
-  // ★ v9.21.0: FORWARD CARRY PRIORITY - if path to goal is clear, carry forward immediately
-  // This check happens BEFORE carry state lock to ensure first-touch carry toward goal
-  if (!me.isGK && st.ball.holdT < 0.32) {
-    const toGoalDir = vnorm(vsub(gc, me.pos));
-    const fwdDir = v(-me.team, 0);
-    // Check if facing roughly toward goal (within 90 degrees)
-    const facingGoal = vdot(me.face, fwdDir) > 0.0;
-    
-    // Check for clear path: no enemy within cone toward goal
-    let clearPathDist = 15.0;
-    for (const p of st.pl) {
-      if (p.team === me.team) continue;
-      const toOpp = vsub(p.pos, me.pos);
-      const proj = vdot(toOpp, toGoalDir);
-      if (proj < 0 || proj > 15.0) continue;
-      const lateral = Math.abs(toOpp.y * toGoalDir.x - toOpp.x * toGoalDir.y);
-      if (lateral < 2.5 && proj < clearPathDist) {
-        clearPathDist = proj;
-      }
-    }
-    
-    // If clear path > 6m ahead and facing forward, carry toward goal
-    const minClearDist = me.role === "FWD" ? 5.0 : me.role === "MID" ? 6.0 : 8.0;
-    if (clearPathDist >= minClearDist && (facingGoal || clearPathDist >= 10.0)) {
-      me.act = "carry";
-      me.tgt = pitchClamp(vadd(me.pos, vscl(toGoalDir, Math.min(clearPathDist - 1.0, 12.0))));
-      me.face = toGoalDir;
-      chosenAction = "carry-forwardClear";
-      return;
-    }
+  // Accelerate through open grass. Recheck at every tactical tick so an
+  // approaching defender, a shooting chance or a closed lane ends the run.
+  const lane=runningLane(st,me);
+  if(lane.near>3.3 && lane.room>5 && vdist(me.pos,gc)>16 &&
+     st.ball.holdT<(me.role==="DEF"?1.55:2.25)){
+    me.act="carry";
+    me.tgt=pitchClamp(vadd(me.pos,v(-me.team*Math.min(11,lane.room-1),0)));
+    return;
   }
 
-  // ★ v9.7.0: Carry state lock - aggressive pass-first with short carry windows
+  // Draw a single marker on the wing before committing to a move.
+  if(Math.abs(me.pos.y)>17 && -me.team*me.pos.x>-8 && -me.team*me.pos.x<45 &&
+      !me.duelRest && st.ball.holdT<1.65 && lane.near>1.65 && lane.near<6 &&
+      st.pl.filter(q=>q.team!==me.team && !q.isGK && vdist(q.pos,me.pos)<6).length===1){
+    me.act="carry";
+    me.tgt=pitchClamp(vadd(me.pos,v(-me.team*4,0)));
+    return;
+  }
+
   if (me.act === "carry") {
     let closestEnemy = Infinity;
     let closestEnemyPos = v(0, 0);
@@ -4460,6 +4472,10 @@ function contest(st:State,dt:number){
     const m=p.motion;
     if(m){
       const expired=m.t+dt>=m.duration;
+      if(m.attack && (!inControl(b,p) || (m.t<.42 && m.kind!=="cut" &&
+         !active.some(d=>d.team!==p.team && !d.isGK && vdist(d.pos,p.pos)<3 && (d.pos.x-p.pos.x)*-p.team>0)))){
+        p.motion=undefined;p.dt=0;continue;
+      }
       p.motion=expired || (m.kind==="delay") || (m.attack && p!==owner) ? undefined : {...m,t:m.t+dt};
       if(expired && m.attack && p===owner){
         const team=p.team===-1?'blue':'red';
@@ -4503,7 +4519,7 @@ function contest(st:State,dt:number){
   }
   // Read both exits once. Commit to the selected lane through the plant and burst.
   if(!owner.motion && !owner.duelRest && b.holdT>.32 && Math.abs(owner.pos.y)>17 &&
-      -owner.team*owner.pos.x>-8 && -owner.team*owner.pos.x<49 && gap<4.3 && goalSide>0 && vdot(owner.face,v(-owner.team,0))>0){
+      -owner.team*owner.pos.x>-8 && -owner.team*owner.pos.x<49 && inControl(b,owner) && exposed<.78 && goalSide>0 && confronting(owner,p)){
     const f=v(-owner.team,0),normal=vperp(f);
     const room=(sign:number)=>{
       const exit=vadd(owner.pos,vadd(vscl(f,3.3),vscl(normal,sign*2.6)));
@@ -4515,7 +4531,7 @@ function contest(st:State,dt:number){
     const left=room(1),right=room(-1);
     if(Math.max(left,right)<1.65)return;
     const side=left>right?1:-1;
-    const kind=gap<2.3?"cut":owner.footParams.ballControl>=8 && vlen(owner.vel)<3.3 && gap>3?"stepover":"feint";
+    const kind=gap<1.5 || vlen(owner.vel)>6?"cut":owner.footParams.ballControl>=8 && vlen(owner.vel)<4.8 && gap>1.85?"stepover":"feint";
     owner.motion={kind,attack:true,t:0,duration:kind==="cut"?.76:1.12,dir:f,side};
     owner.duelRest=2.3;
     st.stats.dribbleAttempts[owner.team===-1?'blue':'red']++;
@@ -5145,10 +5161,6 @@ export function update(st: State, dt: number) {
         if(!p.isGK && b.holdT<.28-.14*control){
           p.act="move";p.tgt=vadd(p.pos,vscl(p.vel,.18));
           p.dt=.28-.14*control-b.holdT;
-        }else if(!p.isGK && b.holdT<1.55 && Math.abs(p.pos.y)>16 &&
-          -p.team*p.pos.x>-10 && -p.team*p.pos.x<42 && !p.duelRest &&
-          !st.pl.some(q=>q.team!==p.team && vdist(q.pos,p.pos)<2.1)){
-          p.act="carry";p.tgt=pitchClamp(vadd(p.pos,v(-p.team*7,-p.pos.y*.045)));
         }else decideHasBall(st, i);
       } else {
         decideNoBall(st, i);
@@ -5793,7 +5805,7 @@ export function update(st: State, dt: number) {
     maxSpeedEff *= (1 - p.turnDebt * turnMaxPenalty);
     
     // 4) Acceleration and velocity update
-    const acc = 8.0 * accFactor;
+    const acc = (p.idx===b.owner && p.act==="carry" && dist>3.5 ? 9.6 : 8.0) * accFactor;
     
     let desiredVel = v(0, 0);
     if (dist > 0.01) {
@@ -5861,5 +5873,6 @@ export function update(st: State, dt: number) {
     
     // ★ v8.9.0: Update foot positions every frame
     updatePlayerFeet(p, dt);
+    if(p.motion?.attack && !inControl(b,p)){p.motion=undefined;p.dt=0}
   }
 }

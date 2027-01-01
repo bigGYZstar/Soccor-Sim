@@ -237,7 +237,7 @@ export function createArena(canvas) {
       const pose=p.keeper||{lean:0,lift:0,low:0};
       const carrying=p.isGK&&b.owner===p.idx&&['catch','hold'].includes(p.gkAnimState);
       const crouch=pose.low, reach=pose.lift, lean=pose.lean*Math.sin(rig.turn);
-      const shot=future&&future.time<=st.time+.245/22.5?future:p.strike;
+      const shot=future&&b.owner===p.idx&&future.time<=st.time+.245/22.5?future:p.strike;
       const age=shot?(st.time-shot.time)*22.5:1;
       const prepare=ease((age+.23)/.22),recover=ease((age-.1)/.29);
       const weight=shot?prepare*(1-recover):0;
@@ -259,7 +259,10 @@ export function createArena(canvas) {
       const follow=ease(age/.115)*(1-ease((age-.115)/.275));
       const kick=shot?Math.max(wind,weight,follow):0;
       // Layer stance, weight transfer and recovery over the running cycle.
-      const m=p.motion,u=m?m.t/m.duration:0;
+      // Check the displayed frame (not the newer simulation snapshot).
+      const controlling=b.owner===p.idx && b.z<.28 &&
+        Math.hypot(b.pos.x-p.pos.x,b.pos.y-p.pos.y)<1.02;
+      const m=p.motion?.attack && !controlling?undefined:p.motion,u=m?m.t/m.duration:0;
       const blend=ease(u/.22)*(1-ease((u-.54)/.46))*(1-kick);
       const sprint=ease((rig.pace-4.1)/3.6)*(1-kick);
       const delay=m?.kind==='delay';
