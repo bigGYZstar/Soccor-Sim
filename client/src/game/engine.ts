@@ -2674,26 +2674,12 @@ export function decideNoBall(st: State, idx: number) {
   
   // ★ v9.8.0: Intended receiver moves toward incoming ball
   // In real soccer, the receiver always moves toward the pass to receive it
-  if (b.free && b.intendedReceiverIdx === idx && b.kickTeam === me.team) {
-    // I am the intended receiver of an in-flight pass from my team
-    // Move toward where the ball is heading (intercept point)
-    const ballSpeed = vlen(b.vel);
-    if (ballSpeed > 1.0) {
-      // Predict where ball will be when I can reach it
-      const toBall = vsub(b.pos, me.pos);
-      const distToBall = vlen(toBall);
-      // Simple intercept: move toward ball's current position
-      // (ball is moving toward me, so meeting point is between us)
-      const meetPoint = distToBall > 2.0 
-        ? vadd(b.pos, vscl(vnorm(b.vel), Math.min(distToBall * 0.3, 3.0)))
-        : b.pos;
-      me.tgt = pitchClamp(meetPoint);
-      me.face = vnorm(toBall);
-      me.act = "move";
-      return;
-    }
+  if (b.free && b.kickActive && b.intendedReceiverIdx === idx && b.kickTeam === me.team) {
+    // The physics step computes this target more frequently than tactical decisions.
+    me.act = "move";
+    return;
   }
-  
+
   if (myTeamHasBall) {
     // ★ v8.3: GK+1 buildup, dynamic stagger (3-1/3-2), Rest Defence
     const carrier = ballOwner;
@@ -4095,6 +4081,8 @@ function runSetPiece(st: State) {
     st.ball.lastTouchTeam = gk.team;
     st.ball.lastKickTeam = gk.team;
     st.ball.lastKickType = "LONG";
+    // Do not send the previous pass recipient after a new goal kick.
+    st.ball.intendedReceiverIdx = nearestEx(st, target, gk.team, gkIdx);
     kick(st, gkIdx, gkKickSpd, false, target, true, 0.12);
     st.ball.lob = 1.0;
     st.ball.z = 0.3;
@@ -4256,6 +4244,88 @@ export function startThrowIn(st: State, throwerIdx: number, targetPos: V) {
   // Throw-in logic - simplified
   st.paused = true;
   st.pauseT = PExt.restartPause;
+}
+
+// Forecast one shared path per physics step. Do not predict random bounce
+// scatter or duel outcomes. Re-plan from the observed velocity after impact.
+function receptionPath(b: Ball) {
+  let {x,y}=b.pos, vx=b.vel.x, vy=b.vel.y;
+  let {z,vz,spinX,spinY,lob}=b;
+  const points: {pos: V; time: number}[]=[];
+  const dt=1/60, decay=Math.exp(-b.spinDecay*dt);
+  for(let i=1;i<=180;i++){
+    x+=vx*dt; y+=vy*dt;
+    if(Math.abs(x)>P.pitchHalfW || Math.abs(y)>P.pitchHalfH)break;
+    const speed=Math.hypot(vx,vy);
+    if(speed>.5){
+      const bend=Math.abs(spinX)>.05?spinX*(z > .3 ? .030 : .018)*dt:0;
+      const prev=vx;
+      vx-=vy*bend; vy+=prev*bend;
+      if(z>0&&Math.abs(spinY)>.05)vz-=spinY*speed*.018*dt;
+    }
+    if(z>0||vz>0){
+      z+=vz*dt; vz-=9.81*dt;
+      if(z<=0&&vz<0){
+        z=0;
+        const loss=spinY < -1.5 ? .5 : spinY < -.5 ? .7 : spinY>.5 ? 1.05 : .9;
+        vx*=loss;vy*=loss;
+        vz*=-1*(spinY < -1.5 ? .1 : spinY < -.5 ? .2 : spinY>.5 ? .55 : .4);
+        if(vz<.3)vz=0;
+      }
+    }
+    spinX*=decay;spinY*=decay;
+    const drag=z > .3 ? .998 : lob > 0 ? .99 : .985;
+    vx*=drag;vy*=drag;lob=Math.max(0,lob-1.5*dt);
+    // Ignore the rising part of a lofted pass and points above playing height.
+    if(i*dt>=b.cooldown && z<1.5 && !(vz>1 && z+vz*vz/19.62>1.5)){
+      if(i%3===0 || speed<.1)points.push({pos:v(x,y),time:i*dt});
+      if(speed<.1 && z===0)break;
+    }
+  }
+  return points;
+}
+
+function meetBall(p: Player, path: ReturnType<typeof receptionPath>, ball: Ball) {
+  const accel=8*(.65+.35*p.staminaShort);
+  const top=P.moveSpeed*(p.cardMods?.moveSpeed??1)*(.85+.15*p.staminaShort);
+  const reach=.65*P.interceptRadius*(p.cardMods?.interceptRadius??1);
+  for(const {pos,time} of path){
+    const dx=pos.x-p.pos.x, dy=pos.y-p.pos.y;
+    if(dx*dx+dy*dy>(top*time+reach)**2)continue;
+    // Project existing momentum before testing whether acceleration can
+    // close the remaining gap. A runner crossing the pass needs time to brake.
+    const drift=Math.min(time,top/accel);
+    const limit=reach+.5*accel*drift*drift+top*(time-drift);
+    if(Math.hypot(dx-p.vel.x*drift,dy-p.vel.y*drift)<=limit)return pos;
+  }
+  return path.length?path[path.length-1].pos:ball.pos;
+}
+
+function receptionTargets(st: State) {
+  const b=st.ball;
+  if(!b.free||b.owner!==null||b.shot||st.paused||st.setPieceRestart||st.kickoffReady)return;
+  const path=receptionPath(b);
+  const targets=new Map<number,V>();
+  const receiver=b.kickActive&&b.intendedReceiverIdx!==null?st.pl[b.intendedReceiverIdx]:undefined;
+  if(receiver&&receiver.team===b.kickTeam&&receiver.idx!==b.lastKickerIdx){
+    targets.set(receiver.idx,meetBall(receiver,path,b));
+  }
+  // One local pursuer per side. Do not drag the goalkeeper out of the box
+  // or send the passer after a ball that is leaving their feet.
+  for(const side of [-1,1]){
+    let best:Player|undefined, distance=Infinity;
+    for(const p of st.pl){
+      if(p.team!==side||p.isGK||st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(p.idx))continue;
+      if(p.idx===b.lastKickerIdx&&b.kickActive&&vlen(b.vel)>2)continue;
+      const d=vdist(p.pos,b.pos);
+      if(d<distance){best=p;distance=d}
+    }
+    if(!best || targets.has(best.idx))continue;
+    const loose=!b.kickActive||vlen(b.vel)<1.5;
+    if(!loose&&(distance>10||side===receiver?.team))continue;
+    targets.set(best.idx,meetBall(best,path,b));
+  }
+  return targets;
 }
 
 export function update(st: State, dt: number) {
@@ -5050,6 +5120,12 @@ export function update(st: State, dt: number) {
     // ★ v8.9.0: Use foot distance for interception (closer foot counts)
     // ★ v9.4.0: Airborne balls (z > 1.5m) cannot be intercepted on the ground
     // ★ v11.32.1: Shot balls are handled by GK save logic only (not interception)
+    // A shot that has rolled to walking pace is a loose ball again.
+    if (b.shot && b.z === 0 && b.vz === 0 && vlen(b.vel)<1.5) {
+      b.shot=false;
+      b.kickActive=false;
+      b.intendedReceiverIdx=null;
+    }
     const canIntercept = b.z < 1.5 && !b.shot; // Ball must be below head height and not a shot
     if (b.cooldown <= 0 && canIntercept) {
       let closestIdx = -1;
@@ -5677,7 +5753,7 @@ export function update(st: State, dt: number) {
           const pd = vdist(st.pl[i].pos, b.pos);
           if (pd < nearestDist) { nearestDist = pd; nearestIdx = i; }
         }
-        if (nearestIdx !== -1) {
+        if (nearestIdx !== -1 && nearestDist <= P.interceptRadius && b.z < 1.5) {
           give(b, nearestIdx, st.pl, st);
           b.freezeT = 0;
         }
@@ -5688,9 +5764,15 @@ export function update(st: State, dt: number) {
   }
   
   // C. Player movement (Phase 5: Replace with inertia + stamina)
+  const tracking = receptionTargets(st);
   for (const p of st.pl) {
     // ★ v11.32.0: Skip non-active players in scenario mode
     if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(p.idx)) continue;
+    const meet = tracking?.get(p.idx);
+    if (meet) {
+      p.tgt = meet;
+      p.act = "move";
+    }
     const desired = vsub(p.tgt, p.pos);
     const dist = vlen(desired);
     
@@ -5741,13 +5823,36 @@ export function update(st: State, dt: number) {
     
     let desiredVel = v(0, 0);
     if (dist > 0.01) {
-      desiredVel = vscl(vnorm(desired), maxSpeedEff);
+      // Approach at a speed that leaves enough space to stop. Compensate
+      // for lateral drift so a crossing run bends into the line of the pass.
+      if (meet) {
+        const direction = vnorm(desired);
+        const lateral = vsub(p.vel, vscl(direction, vdot(p.vel, direction)));
+        const braking = acc * 1.35;
+        const approach = Math.min(maxSpeedEff, Math.sqrt(2 * braking * dist), dist * 5);
+        desiredVel = vsub(vscl(direction, approach), vscl(lateral, .75));
+        // At sprint speed, shed sideways momentum before the body
+        // crosses the passing lane, even if the meeting point is farther upfield.
+        const ballSpeed = vlen(b.vel);
+        if (ballSpeed > 1 && b.z < .5) {
+          const normal = vperp(vnorm(b.vel));
+          const offset = vdot(vsub(b.pos,p.pos),normal);
+          const cross = vdot(p.vel,normal);
+          if (cross*offset>0 && cross*cross >= 2*acc*Math.abs(offset)) {
+            desiredVel = vsub(desiredVel,vscl(normal,vdot(desiredVel,normal)+cross*.4));
+          }
+        }
+        if (vlen(desiredVel)>maxSpeedEff) desiredVel=vscl(vnorm(desiredVel),maxSpeedEff);
+      } else {
+        desiredVel = vscl(vnorm(desired), maxSpeedEff);
+      }
     }
     
     const dv = vsub(desiredVel, p.vel);
     const dvLen = vlen(dv);
     if (dvLen > 0.0001) {
-      const dvStep = Math.min(dvLen, acc * dt);
+      const braking = meet && vdot(dv,p.vel)<0;
+      const dvStep = Math.min(dvLen, acc * (braking ? 1.45 : 1) * dt);
       p.vel = vadd(p.vel, vscl(vnorm(dv), dvStep));
     }
     
@@ -5755,13 +5860,17 @@ export function update(st: State, dt: number) {
     p.pos = vadd(p.pos, vscl(p.vel, dt));
     
     // Target proximity: decelerate to prevent oscillation
-    if (dist < 0.2) {
+    if (!meet && dist < 0.2) {
       p.vel = vscl(p.vel, 0.5);
     }
     
     // Keep the contact heading through the follow-through, including lateral passes.
     if (p.strike && (st.time - p.strike.time) * 22.5 < .15) {
       p.face = {...p.strike.direction};
+    } else if (meet && vdist(b.pos,p.pos)>.15) {
+      const look = vnorm(vsub(b.pos,p.pos));
+      p.face = curSpeed<2 || vdist(b.pos,p.pos)<3 ? look :
+        vnorm(vlerp(vnorm(p.vel),look,.35));
     } else if (vlen(p.vel) > 0.1) {
       p.face = vnorm(p.vel);
     }
