@@ -1,3 +1,4 @@
+import { cards, squads } from '../game/roster.js';
 import { createArena } from '../game/arena.js';
 import { SPEED_MULTIPLIERS } from '../game/types';
 import { useEffect, useRef, useState, useCallback } from 'react';
@@ -7,7 +8,7 @@ import { useLocation } from 'wouter';
 import { State, V, SpeedMode, GoalReplay, GoalReplayFrame, Player, Ball, BallTrailDot, ActionLogEntry } from '../game/types';
 import { P, FormationId, FORMATION_IDS, FORMATIONS } from '../game/constants';
 import { v, vadd, vscl } from '../game/math';
-import { mkState, mkCustomState, doKickOff, update } from '../game/engine';
+import { mkCustomState, doKickOff, update } from '../game/engine';
 import type { CardPlayerData } from '../game/engine';
 import { useCollection } from '@/hooks/useCollection';
 import MatchResultScreen from '@/components/MatchResultScreen';
@@ -1555,7 +1556,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
   const stRef = useRef<State>(
     blueCards && redCards
       ? mkCustomState(blueFormation, redFormation, blueCards, redCards)
-      : mkState(blueFormation, redFormation)
+      : mkCustomState(blueFormation, redFormation, cards(squads[0]), cards(squads[1]))
   );
   const reqRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
@@ -1634,7 +1635,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
     try { arena = createArena(field); } catch (err) { console.warn(err); camera.current.mode=4; setView(4); }
     const draw = (ctx:CanvasRenderingContext2D, canvas:HTMLCanvasElement, state:State) => {
       const {mode,zoom,angle}=camera.current;
-      if(!arena || mode===4){render(ctx,canvas,state);return}
+      if(!arena || mode===4){arena?.hide();render(ctx,canvas,state);return}
       arena.draw(state,mode,zoom,angle);
       const w=canvas.clientWidth,h=canvas.clientHeight;
       ctx.clearRect(0,0,w,h);ctx.save();ctx.translate(w/2,14);

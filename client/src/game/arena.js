@@ -1,3 +1,4 @@
+import {appearance,createOverlay} from './roster.js';
 import * as T from 'three';
 
 // World units are metres. Local forward is +Z; pitch Y maps to world -Z.
@@ -5,6 +6,7 @@ export function createArena(canvas) {
   canvas.style.imageRendering='pixelated';
   const context=canvas.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
   const renderer=context?new T.WebGLRenderer({canvas,context,antialias:false,alpha:false}):software(canvas);
+  const overlay=createOverlay(canvas),marker=new T.Vector3();
   const scene=new T.Scene(), camera=new T.PerspectiveCamera(39,1,.12,360);
   scene.background=new T.Color(0xb2d7ef);
   scene.fog=new T.FogExp2(0xbad6e9,.0036);
@@ -138,10 +140,10 @@ export function createArena(canvas) {
     function joint(parent,x,y,z){
       const o=new T.Group();o.position.set(x,y,z);parent.add(o);return o;
     }
-    const skin=[0x9a5737,0x6a3928,0xd69363,0xe8b186,0xbf774e][p.idx%5];
+    const [skin,hair]=appearance(p);
     const shirt=p.isGK?(p.isBlue?0xffbb18:0x8b4adc):p.isBlue?0x1359dc:0xd81934;
     const shorts=p.isBlue?0x102654:0xfaffff,sock=p.isBlue?0xeaf4ff:0xbc1024;
-    const hair=[0x241915,0x171315,0x462b20,0x251f20,0x171317][p.idx%5];
+
     function part(parent,color,x,y,z,w,h,d,batch=bodies){
       const o=joint(parent,x,y,z);o.scale.set(w,h,d);parts.push([batch,o,new T.Color(color)]);return o;
     }
@@ -201,7 +203,7 @@ export function createArena(canvas) {
     if(!frames.length||frames.at(-1).time!==live.time){
       const b=live.ball;
       frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
-        pl:live.pl.map(p=>({idx:p.idx,num:p.num,isBlue:p.isBlue,isGK:p.isGK,
+        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,
           pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
     }
     while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
@@ -300,13 +302,20 @@ export function createArena(canvas) {
     eye.set(focus.x+Math.sin(theta)*radius,alt*zoom*(view===3?portrait:1)+focus.y,focus.z+Math.cos(theta)*radius);
     camera.position.copy(eye);camera.fov=fov;camera.far=Math.max(360,radius*4);
     camera.lookAt(focus);camera.updateProjectionMatrix();renderer.render(scene,camera);
+    const active=st.pl[b.owner]??st.pl.reduce((best,p)=>{
+      const dist=q=>(q.pos.x-bx)**2+(q.pos.y-by)**2;
+      return dist(p)<dist(best)?p:best;
+    });
+    marker.set(active.pos.x,2.12,-active.pos.y).project(camera);
+    overlay.show(live.pl[active.idx],marker.x*.5+.5,.5-marker.y*.5);
   }
   function dispose(){
+    overlay.remove();
     const resources=new Set();
     scene.traverse(o=>{if(o.isMesh){resources.add(o.geometry);resources.add(o.material);if(o.material.map)resources.add(o.material.map);if(o.isInstancedMesh)o.dispose()}});
     resources.forEach(r=>r.dispose());renderer.dispose();
   }
-  return {draw,dispose};
+  return {draw,dispose,hide:()=>overlay.show(null)};
 }
 
 // Software depth buffer for browsers without WebGL2. Uses the same scene graph,
