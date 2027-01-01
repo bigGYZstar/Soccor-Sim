@@ -1,3 +1,5 @@
+import { stadium } from '../game/stadium';
+import { SPEED_MULTIPLIERS } from '../game/types';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useLocation } from 'wouter';
 
@@ -1494,12 +1496,7 @@ const renderReplayFrame = (
 // ★ v11.18.0: 6-stage speed modes (added VSLOW)
 const SPEED_MODES: SpeedMode[] = ["REAL", "VSLOW", "LOW", "MID", "FAST", "VFAST"];
 const SPEED_LABELS: Record<SpeedMode, string> = {
-  REAL:  "REAL",
-  VSLOW: "V.SLOW",   // ★ v11.18.0: Very slow x0.10
-  LOW:   "SLOW",
-  MID:   "NORMAL",
-  FAST:  "FAST",
-  VFAST: "V.FAST",
+  REAL:"1×", VSLOW:"2.25×", LOW:"3.375×", MID:"9×", FAST:"22.5×", VFAST:"45×"
 };
 const SPEED_COLORS: Record<SpeedMode, string> = {
   REAL:  "#a78bfa",  // Soft purple for real-time
@@ -1523,9 +1520,9 @@ function SpeedToggle({ speed, onToggle, onSetMode }: { speed: SpeedMode; onToggl
               background: isActive ? SPEED_COLORS[mode] : RETRO_DARK,
               border: `1.5px solid ${SPEED_COLORS[mode]}`,
               color: isActive ? "#000" : SPEED_COLORS[mode],
-              fontFamily: RETRO_FONT,
-              fontSize: "clamp(4px, 0.85vw, 8px)",
-              padding: "clamp(2px, 0.5vh, 5px) clamp(3px, 0.8vw, 7px)",
+              fontFamily: "monospace",
+              fontSize: "clamp(8px, 2vw, 13px)",
+              padding: "8px 4px",
               cursor: "pointer",
               letterSpacing: "0.5px",
               transition: "background 0.15s, color 0.15s",
@@ -1562,7 +1559,9 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
   );
   const reqRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
-  const [speed, setSpeed] = useState<SpeedMode>("MID");
+  const [speed, setSpeed] = useState<SpeedMode>("REAL");
+  const camera = useRef({x:0,y:0,mode:0,last:0});
+  const [view,setView] = useState(0);
   const [showResult, setShowResult] = useState(false);
   const resultShownRef = useRef(false);
 
@@ -1627,41 +1626,16 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
     window.addEventListener('resize', onResize);
     onResize();
 
+    let budget = 0;
+    const draw = (ctx:CanvasRenderingContext2D, canvas:HTMLCanvasElement, state:State) =>
+      camera.current.mode===2 ? render(ctx,canvas,state) : stadium(ctx,canvas,state,camera.current);
     const loop = (t: number) => {
       if (!lastTimeRef.current) lastTimeRef.current = t;
       const elapsed = (t - lastTimeRef.current) / 1000;
       lastTimeRef.current = t;
       
-      // ★ v12.0.0: SPEED-MODE-INDEPENDENT SIMULATION
-      // All speed modes produce IDENTICAL simulation results.
-      // Speed is controlled by calling update() more times per animation frame.
-      //
-      // Base: MID mode = 2 sub-steps per frame (physics dt < 0.1s for collision accuracy)
-      // Faster modes multiply the base sub-steps:
-      //   MID:   2 sub-steps (baseline, ~7.5 min real time)
-      //   FAST:  5 sub-steps (2.5x faster than MID, ~3 min)
-      //   VFAST: 10 sub-steps (5x faster than MID, ~1.5 min)
-      // Slower modes use fewer sub-steps (but minimum 1):
-      //   SLOW:  1 sub-step (0.5x of MID, ~15 min)
-      //   VSLOW: 1 sub-step (0.25x of MID, ~30 min - capped at 1)
-      //   REAL:  1 sub-step (0.11x of MID, ~68 min - capped at 1)
-      //
-      // Each sub-step receives dt = rawDt / baseSubSteps (NOT / totalSubSteps)
-      // so that physics dt per call is identical regardless of speed mode.
-      const rawDt = Math.min(0.05, elapsed);
-      const speed = stRef.current.speed;
-      // Base sub-steps for physics accuracy (MID baseline)
-      const BASE_SUB_STEPS = 2;
-      // Speed multiplier relative to MID (0.40)
-      const MID_SPEED_MUL = 0.40;
-      const speedMulMap: Record<string, number> = {
-        REAL: 240/5400, VSLOW: 0.10, LOW: 0.15, MID: 0.40, FAST: 1.0, VFAST: 2.0
-      };
-      const currentSpeedMul = speedMulMap[speed] ?? MID_SPEED_MUL;
-      const speedRatio = currentSpeedMul / MID_SPEED_MUL; // 1.0 for MID, 2.5 for FAST, 5.0 for VFAST
-      const totalSubSteps = Math.max(1, Math.round(BASE_SUB_STEPS * speedRatio));
-      // dt per update call is ALWAYS rawDt / BASE_SUB_STEPS (same physics dt regardless of speed)
-      const dt = rawDt / BASE_SUB_STEPS;
+      const rawDt = Math.min(0.25, elapsed);
+      const currentSpeedMul = SPEED_MULTIPLIERS[stRef.current.speed];
       // ★ v11.28.0: If in replay mode, render replay frame using render() directly
       if (replayRef.current) {
         const rep = replayRef.current;
@@ -1844,7 +1818,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
             setPiece: null,
             setPieceRestart: null,
           };
-          render(ctx, canvas, pseudoSt);
+          draw(ctx, canvas, pseudoSt);
           // Draw REPLAY label and goal banner on top
           const rw = canvas.clientWidth;
           const rh = canvas.clientHeight;
@@ -1893,10 +1867,13 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
       }
 
       if (rawDt > 0.001) {
-        for (let _s = 0; _s < totalSubSteps; _s++) {
-          update(stRef.current, dt);
+        // Carry fractions across display frames. One tick is 1/60 pitch second.
+        budget += rawDt * currentSpeedMul / SPEED_MULTIPLIERS.REAL * 60;
+        while (budget >= 1) {
+          update(stRef.current, 1 / (60 * 9));
+          budget -= 1;
         }
-        render(ctx, canvas, stRef.current);
+        draw(ctx, canvas, stRef.current);
         // ★ v11.27.0: Detect new goal replay and trigger replay mode
         // Wait for screenEffect to finish (2.5s), then show replay
         const goalReplays = stRef.current.goalReplays;
@@ -1964,6 +1941,10 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
           touchAction: "none" 
         }}
       />
+      <button style={{position:'absolute',right:10,top:window.innerWidth<480?60:16,background:'#0b1929dd',color:'white',padding:'7px 12px',borderRadius:6,fontSize:13}}
+        onClick={()=>{camera.current.mode=(view+1)%3;setView(camera.current.mode);}}>
+        {['3D 追尾','3D 全景','2D 戦術'][view]} ⇄
+      </button>
       {/* Bottom control bar */}
       <div style={{
         position: "absolute",

@@ -481,7 +481,7 @@ export function mkState(blueFormation: FormationId = "4-4-2", redFormation: Form
     over: false, paused: false, pauseT: 0, koSide: Math.random() < 0.5 ? -1 : 1,  // Randomize initial kickoff
     kickoffReady: true, kickoffCountdown: 1.5,  // 1.5s countdown before kickoff is taken
     trail: null, flash: 0, flashTxt: "", restartT: 0,
-    speed: "MID",  // ★ v11.6.0: Default = NORMAL (12× speed, ~7-8min for 90min match)
+    speed: "REAL",
     setPiece: null,
     setPieceRestart: null,
     stats: { 
@@ -4261,7 +4261,7 @@ export function update(st: State, dt: number) {
     // so the result screen can detect when the FULL TIME overlay fades
     // ★ v11.9.0: Use physDt (real-time) for visual timers after game over
     if (st.screenEffect.timer > 0) {
-      st.screenEffect.timer -= dt;
+      st.screenEffect.timer -= dt * 9;
     }
     if (st.flash > 0) {
       st.flash = Math.max(0, st.flash - dt * 2);
@@ -4282,12 +4282,11 @@ export function update(st: State, dt: number) {
   //   - Faster modes: caller calls update() more times per animation frame
   //   - This guarantees identical physics, AI decisions, and match outcomes
   //
-  // physDt = raw dt from caller (visual-only timers: pause, flash, log TTL)
-  const physDt = dt;                    // Raw dt from caller
-  const PHYS_SCALE = 10.8;             // 27.0 * 0.40 (MID baseline) = 10.8
-  dt = physDt * PHYS_SCALE;            // Physics dt: always same regardless of speed mode
-  const SIM_RATE = 0.40;               // ★ v12.0.0: Fixed sim rate (= MID speedMul baseline)
-  const simDt = physDt * SIM_RATE;     // Match clock dt: FIXED (no speedMul)
+  // Caller supplies baseline seconds. Convert to pitch seconds and internal clock units.
+  const simDt = dt * 0.4;
+  const physDt = simDt * (90 * 60 / P.matchDuration);
+  const PHYS_SCALE = 1;
+  dt = physDt;
   // Keep speedMul available for replay capture timing only (not for game logic)
   const speedMul = SPEED_MULTIPLIERS[st.speed] ?? 0.40;
   
