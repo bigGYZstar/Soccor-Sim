@@ -221,7 +221,10 @@ export function createArena(canvas) {
     return frames[0];
   }
   function draw(live,view=0,zoom=1,angle=0){
-    const st=present(live);
+    const highlight=live.highlight;
+    if(highlight)frames.length=0;
+    const st=highlight?live:present(live);
+    if(st.time<last)mode=-1;
     const width=canvas.clientWidth,height=canvas.clientHeight;
     if(!width||!height)return;
     if(w!==width||h!==height){
@@ -322,6 +325,7 @@ export function createArena(canvas) {
         arm.rotation.x=.18-gait*.76*swing+(active?1:-1)*(follow-wind)*.55;
         elbow.rotation.x=-.33-gait*.87-kick*.31;
         if(!p.isGK){
+          if(highlight?.celebrate===p.idx)arm.rotation.z=s*(.2+highlight.lift*2.15);
           const lead=s===sign,plant=guard+block;
           hip.rotation.z=s*(.045+.34*guard+.48*block+.17*trick);
           hip.rotation.x+=swing*.27*sprint-.45*plant-.24*trick-(lead?1.02:.29)*poke;
@@ -403,9 +407,32 @@ export function createArena(canvas) {
     if(view===3)focus.set(0,0,0);
     const theta=angle+(view===2?1.05:0);
     eye.set(focus.x+Math.sin(theta)*radius,alt*zoom*(view===3?portrait:1)+focus.y,focus.z+Math.cos(theta)*radius);
-    camera.position.copy(eye);camera.fov=fov;camera.far=Math.max(360,radius*4);
-    camera.lookAt(focus);camera.updateProjectionMatrix();renderer.render(scene,camera);
+    // In the final third include the keeper and both posts. Replay from
+    // behind the attack, looking diagonally toward the goal mouth.
+    let cameraAim=focus;
+    if(highlight){
+      const side=highlight.side, replay=highlight.replay;
+      const span=Math.hypot(side*52.5-bx,by);
+      const distance=Math.max(14,span*.83+8)*portrait;
+      focus.set(bx*.54+side*52.5*.46,1.12,-by*.54);
+      eye.set(focus.x-side*distance*(replay?.87:.40),
+        (replay?.36:.48)*distance+1,focus.z+distance*(replay?.54:.93));
+      camera.fov=44;
+    }else if(view!==3){
+      const mix=ease((Math.abs(bx)-32)/12)*ease((26-Math.abs(by))/12);
+      if(mix>0){
+        const side=Math.sign(bx), span=Math.hypot(side*52.5-bx,by);
+        const radius=Math.max(16,span*.82+8)*portrait;
+        target.set(bx*.6+side*21,1,-by*.6);
+        cameraAim=focus.clone().lerp(target,mix);
+        eye.lerp(target.set(target.x-side*radius*.38,radius*.48+1,target.z+radius*.93),mix);
+        camera.fov=fov+(44-fov)*mix;
+      }
+    }
+    camera.position.copy(eye);camera.fov=highlight?44:cameraAim===focus?fov:camera.fov;camera.far=Math.max(360,radius*4);
+    camera.lookAt(cameraAim);camera.updateProjectionMatrix();renderer.render(scene,camera);
     // Keep the passer card in flight, but only label a player in possession.
+    if(highlight){overlay.show(null);return}
     const active=st.pl[b.owner];
     if(!active){overlay.show(live.pl[b.passer]??null,-1,-1);return}
     marker.set(active.pos.x,2.12,-active.pos.y).project(camera);

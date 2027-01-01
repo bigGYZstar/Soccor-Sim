@@ -407,6 +407,7 @@ export interface State {
   pauseT: number;
   koSide: number;
   kickoffReady: boolean;   // Whether kickoff is waiting to be taken
+  goalHold?: number; // Pitch seconds remaining before the restart
   kickoffCountdown: number; // Countdown before kickoff is taken
   trail: Trail | null;
   flash: number;

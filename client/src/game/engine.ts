@@ -1922,6 +1922,8 @@ function separate(st:State){
 }
 
 export function doKickOff(st: State, side?: number) {
+  st.goalHold=0;
+  if(st.screenEffect.type==="goal")st.screenEffect.timer=0;
   st.whistle=undefined;
   for(const p of st.pl){p.motion=undefined;p.breakout=undefined;p.passAndMoveTimer=0;p.duelRest=0;p.arm=undefined;p.grip=0}
   if (side !== undefined) st.koSide = side;
@@ -3123,6 +3125,11 @@ export function update(st: State, dt: number) {
   const physDt = simDt * (90 * 60 / P.matchDuration);
   const PHYS_SCALE = 1;
   dt = physDt;
+  if(st.goalHold){
+    st.goalHold=Math.max(0,st.goalHold-physDt);
+    if(st.goalHold<1e-6)doKickOff(st);
+    return;
+  }
   // Keep speedMul available for replay capture timing only (not for game logic)
   const speedMul = SPEED_MULTIPLIERS[st.speed] ?? 0.40;
   
@@ -4057,7 +4064,7 @@ export function update(st: State, dt: number) {
         });
       }
       st.koSide = g;  // Fixed: scoring team's opponent gets kickoff
-      doKickOff(st);
+      st.goalHold=2;
       return;
     }
   } else {
@@ -4199,7 +4206,7 @@ export function update(st: State, dt: number) {
           });
         }
         st.koSide = g;
-        doKickOff(st);
+        st.goalHold=2;
         return;
       }
       

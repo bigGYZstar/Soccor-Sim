@@ -1,4 +1,5 @@
 import '../game/match.css';
+import {createBroadcast} from '../game/broadcast.js';
 import { cards, squads } from '../game/roster.js';
 import { createArena } from '../game/arena.js';
 import { SPEED_MULTIPLIERS } from '../game/types';
@@ -1579,7 +1580,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
   const replayPlayingRef = useRef(true);
   const replayTimeRef = useRef(0);  // elapsed seconds for animation
   const replayAccumRef = useRef(0); // frame accumulator
-  const lastGoalReplayCountRef = useRef(0); // track how many replays we've shown
+  const highlightButton=useRef<HTMLButtonElement>(null);
   const replayLastInteractRef = useRef(0); // wall-clock seconds since last user interaction (for 5s auto-skip)
   const preReplaySpeedRef = useRef<SpeedMode | null>(null); // ★ v12.3.0: Save speed before replay to restore after
 
@@ -1630,7 +1631,9 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
     window.addEventListener('resize', onResize);
     onResize();
 
-    let budget = 0;
+    const broadcast=createBroadcast(update);
+    const control=highlightButton.current;
+    if(control)control.onclick=()=>broadcast.toggle();
     const field = fieldRef.current!;
     let arena: ReturnType<typeof createArena> | undefined;
     try { arena = createArena(field); } catch (err) { console.warn(err); camera.current.mode=4; setView(4); }
@@ -1645,7 +1648,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
       ctx.fillStyle='#fff';ctx.fillText('BLU  '+state.scoreBlue+' – '+state.scoreRed+'  RED',-48,18);
       const t=Math.floor(state.matchClock*60+.00001);
       ctx.fillStyle='#c9ff62';ctx.fillText((state.half===1?'前 ':'後 ')+String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'),75,18);
-      const msg=state.halftimeShow?'HALF TIME':state.kickoffReady?'KICK OFF':state.screenEffect.timer>0?state.screenEffect.text:'';
+      const msg=(state as State & {highlight?:{label:string}}).highlight?.label || (state.halftimeShow?'HALF TIME':state.kickoffReady?'KICK OFF':state.screenEffect.timer>0?state.screenEffect.text:'');
       if(msg){ctx.fillStyle='#07192ccc';ctx.fillRect(-100,42,200,32);ctx.fillStyle='#fff';ctx.fillText(msg,0,58,195)}
       ctx.restore();
     };
@@ -1887,41 +1890,17 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
       }
 
       if (rawDt > 0.001) {
-        // Carry fractions across display frames. One tick is 1/60 pitch second.
-        budget += rawDt * currentSpeedMul / SPEED_MULTIPLIERS.REAL * 60;
-        while (budget >= 1) {
-          update(stRef.current, 1 / (60 * 9));
-          budget -= 1;
+        const state=stRef.current;
+        const display=broadcast.advance(state,rawDt,currentSpeedMul/SPEED_MULTIPLIERS.REAL);
+        if(control){
+          control.hidden=!broadcast.available;
+          control.textContent=broadcast.playing?'スキップ ▶':'ハイライト';
         }
-        draw(ctx, canvas, stRef.current);
-        // ★ v11.27.0: Detect new goal replay and trigger replay mode
-        // Wait for screenEffect to finish (2.5s), then show replay
-        const goalReplays = stRef.current.goalReplays;
-        const newCount = goalReplays.length;
-        if (newCount > lastGoalReplayCountRef.current) {
-          // New goal just scored - wait for screenEffect to finish then start replay
-          const latestReplay = goalReplays[newCount - 1];
-          const waitMs = 2600; // slightly after 2.5s screenEffect
-          lastGoalReplayCountRef.current = newCount;
-          // ★ v12.3.0: Save current speed BEFORE setTimeout (avoid stale closure)
-          const savedSpeed = stRef.current.speed as SpeedMode;
-          setTimeout(() => {
-            // ★ v12.3.0: Save current speed and switch to VSLOW for replay
-            preReplaySpeedRef.current = savedSpeed;
-            setSpeed("VSLOW");
-            stRef.current.speed = "VSLOW";
-            // Start replay from beginning
-            replayRef.current = latestReplay;
-            replayFrameIdxRef.current = 0;
-            replayPlayingRef.current = true;
-            replayTimeRef.current = 0;
-            replayAccumRef.current = 0;
-            setActiveReplay(latestReplay);
-            setReplayFrameIdx(0);
-            setReplayPlaying(true);
-            setShowReplayControls(false);
-          }, waitMs);
+        if(display.highlight && (!arena||camera.current.mode===4)){
+          display.pl=display.pl.map((p,i)=>({...state.pl[i],...p}));
+          display.screenEffect={...state.screenEffect,text:display.highlight.label,timer:1};
         }
+        draw(ctx,canvas,display);
         // ★ v10.2.0: Detect fulltime and show result screen after overlay fades
         if (stRef.current.matchPhase === "fulltime" && !resultShownRef.current) {
           if (stRef.current.screenEffect && stRef.current.screenEffect.timer <= 0) {
@@ -1978,6 +1957,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
         onClick={()=>{camera.current={mode:(view+1)%5,angle:0,zoom:1};setView(camera.current.mode);}}>
         {['3D 追尾','3D 中継','3D ピッチ','3D 全景','2D 戦術'][view]} ⇄
       </button>
+      <button ref={highlightButton} hidden style={{position:'absolute',right:10,top:window.innerWidth<480?108:66,background:'#101541',color:'#fff2a4',border:'2px solid #fff2a4',padding:'10px',font:'15px Stadium16,monospace'}}>ハイライト</button>
       {/* Bottom control bar */}
       <div style={{
         position: "absolute",
