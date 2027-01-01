@@ -1,0 +1,53 @@
+import {it,expect} from "vitest";
+import {mkState,update,doPassTo,decideNoBall,decideHasBall,isOffside} from "./engine";
+
+function buildUp(){
+  const s=mkState(),p=s.pl[6],q=s.pl[9];
+  Object.assign(s,{time:1,matchPhase:"play",kickoffReady:false,scenarioActiveIdxs:new Set([6,9,11,12])});
+  Object.assign(p,{pos:{x:-18,y:3},tgt:{x:-18,y:3},face:{x:1,y:0},vel:{x:0,y:0}});
+  Object.assign(q,{pos:{x:3,y:3},tgt:{x:3,y:3},vel:{x:0,y:0}});
+  s.pl[12].pos={x:28,y:3};
+  Object.assign(s.ball,{owner:6,free:false,pos:{x:-17.8,y:3},z:0,holdT:1,lastTouchTeam:p.team});
+  return s;
+}
+it("keeps a clear 21m pass on grass and supports it in flight",()=>{
+  const s=buildUp(),p=s.pl[6];
+  doPassTo(s,6,9);
+  expect(s.ball.kickKind).toBe("PASS");
+  expect(s.ball.vz).toBe(0);
+  decideNoBall(s,6);
+  expect(p.tgt.x>p.pos.x).toBe(true);
+  for(let i=0;i<30;i++)update(s,1/540);
+  expect(p.passAndMoveTimer>1).toBe(true);
+  expect(p.vel.x>0).toBe(true);
+});
+it("uses the second last defender and exempts the passers own half",()=>{
+  const s=buildUp(),q=s.pl[9];
+  q.pos.x=29;
+  expect(isOffside(s,q,s.ball.pos)).toBe(true);
+  q.pos.x=-2;s.pl[12].pos.x=-6;
+  expect(isOffside(s,q,s.ball.pos)).toBe(false);
+});
+it("carries beyond the marker after a feint unless the lane closes",()=>{
+  const s=buildUp(),p=s.pl[6];
+  p.breakout={dir:{x:.8,y:.6},until:1.7};
+  s.pl[12].pos={x:-18.8,y:3};
+  decideHasBall(s,6);
+  expect(p.act).toBe("carry");
+  expect(p.tgt.x>p.pos.x+3).toBe(true);
+  s.pl[12].pos={x:-16.4,y:4.2};
+  decideHasBall(s,6);
+  expect(p.breakout===undefined).toBe(true);
+});
+it("releases a ready goal kick exactly once before the wait timeout",()=>{
+  const s=mkState();
+  Object.assign(s,{time:1,matchPhase:"play",kickoffReady:false});
+  s.pl[9].pos.x=12;
+  s.setPieceRestart={kind:"GOALKICK",team:-1,pos:{x:-49.75,y:0},phase:"kick",timer:1,
+    takerIdx:0,targetPos:{x:12,y:0},positioned:true,throwArmAngle:0,kickRunProgress:1,
+    logEmitted:false,fwdWaitTimer:0};
+  const seq=s.ball.kickSeq;
+  update(s,1/540);
+  expect(s.ball.kickSeq).toBe(seq+1);
+  expect(s.setPieceRestart).toBeNull();
+});

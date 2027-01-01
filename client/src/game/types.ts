@@ -252,6 +252,7 @@ export interface Player {
   grip?:number;
   pulls?:number;
   booked?:boolean;
+  breakout?:{until:number;dir:V};
   duelRest?:number;
   motion?:{kind:"delay"|"slide"|"block"|"tackle"|"feint"|"stepover"|"cut";t:number;duration:number;dir:V;side:number;attack?:boolean;hit?:boolean;marker?:number;read?:boolean};
   keeper?: {lean:number; lift:number; low:number};

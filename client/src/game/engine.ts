@@ -658,6 +658,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   if(reason==="pickup"&&touchHeight>0)ball.z=touchHeight;
   ball.intendedReceiverIdx=null;
   if(ball.owner!==null && pl[ball.owner].motion?.attack)pl[ball.owner].motion=undefined;
+  pl[idx].breakout=undefined;pl[idx].passAndMoveTimer=0;
   ball.owner = idx; ball.free = false; ball.shot = false;
   // Preserve the actual first touch, then settle toward a foot over several ticks.
   if(reason==="setpiece" || vdist(ball.pos,pl[idx].pos)>1.6)ball.pos={...pl[idx].pos};
@@ -1008,13 +1009,7 @@ export function isOffside(st: State, receiver: Player, ballPosAtKick: V): boolea
   if (receiver.isGK) return false;
   const attackDir = -receiver.team;
   if ((receiver.pos.x - ballPosAtKick.x) * attackDir <= 0) return false;
-  let secondLast = -Infinity;
-  for (const p of st.pl) {
-    if (p.team === receiver.team) continue;
-    const px = p.pos.x * attackDir;
-    if (px > secondLast) secondLast = px;
-  }
-  return (receiver.pos.x * attackDir > secondLast + PExt.offsideMargin);
+  return receiver.pos.x*attackDir>defenceLine(st,receiver.team)+PExt.offsideMargin;
 }
 
 export function openness(st: State, p: Player): number {
@@ -1042,202 +1037,6 @@ export function laneBlocked(st: State, from: V, to: V, team: number): boolean {
     if (vdist(closest, opp.pos) < 0.4) return true;
   }
   return false;
-}
-
-/** ★ v9.5.0: Evaluate if a receiver has progressive pass options (can play forward after receiving) */
-function receiverHasProgressivePass(st: State, receiverIdx: number, passerIdx: number): boolean {
-  const receiver = st.pl[receiverIdx];
-  const gc = v(-receiver.team * PExt.pitchHalfW, 0);
-  let count = 0;
-  for (let i = 0; i < st.pl.length; i++) {
-    if (i === receiverIdx || i === passerIdx) continue;
-    const tm = st.pl[i];
-    if (tm.team !== receiver.team) continue;
-    const dist = vdist(receiver.pos, tm.pos);
-    if (dist < 3.0 || dist > 30.0) continue;
-    // Is this teammate ahead of the receiver?
-    const gp = (tm.pos.x - receiver.pos.x) * -receiver.team;
-    if (gp <= 1.0) continue; // Must be at least 1m forward
-    // Is the lane open?
-    if (!laneBlocked(st, receiver.pos, tm.pos, receiver.team)) {
-      count++;
-      if (count >= 1) return true; // At least 1 progressive option
-    }
-  }
-  return false;
-}
-
-/**
- * ★ v9.13.0: Space-scan algorithm for wide attackers (LM/RM/LW/RW)
- * Instead of home-anchor based positioning, scan forward space on the player's side
- * and move to the best open position to receive a pass.
- * 
- * Key principles:
- * - Stay on your side (LM stays left, RM stays right) but move forward into space
- * - Score candidate positions by: openness, forward progress, pass lane to carrier, offside safety
- * - Minimal home anchor: only a slight bias toward home.y to prevent crossing to wrong side
- */
-function findBestSpaceForWide(st: State, me: Player, carrier: Player, forwardRunMode: boolean = false): V {
-  const attackDir = -me.team; // Direction of attack
-  const mySide = Math.sign(me.home.y); // -1 = left side, +1 = right side
-  const pitchW = PExt.pitchHalfW;
-  const pitchH = PExt.pitchHalfH;
-  
-  // Generate candidate positions: grid of points on my side, from current x to well ahead of carrier
-  const candidates: { pos: V; score: number }[] = [];
-  
-  // ★ v9.17.0: In forward run mode, scan from carrier to opponent DEF line
-  // Find opponent DEF line position
-  const oppDefs = st.pl.filter(p => p.team !== me.team && p.role === "DEF");
-  let oppDefLineX = -me.team * pitchW * 0.7;
-  if (oppDefs.length > 0) oppDefLineX = oppDefs.reduce((s, p) => s + p.pos.x, 0) / oppDefs.length;
-  
-  const scanAhead = forwardRunMode ? 55.0 : 40.0; // Much further scan
-  const startX = carrier.pos.x; // Always start from carrier
-  const endX = forwardRunMode 
-    ? oppDefLineX - attackDir * 5.0  // Scan up to opponent DEF line
-    : startX - attackDir * scanAhead;
-  
-  // ★ v9.18.0: Y range - ENFORCE side discipline, use full width
-  // Wide players MUST stay on their side to provide width
-  const yCenter = me.home.y * 0.9; // Was 0.7 - stay much closer to home side
-  const yRange = forwardRunMode ? 8.0 : 10.0; // Tighter range to prevent central drift
-  
-  // Generate 8x5 grid of candidate positions (more resolution)
-  const xSteps = forwardRunMode ? 8 : 6;
-  for (let xi = 0; xi < xSteps; xi++) {
-    const t = xi / (xSteps - 1);
-    const candX = startX + (endX - startX) * t;
-    
-    for (let yi = 0; yi < 5; yi++) {
-      const yT = yi / 4;
-      const candY = yCenter - yRange + yRange * 2 * yT;
-      
-      const pos = pitchClamp(v(
-        clamp(candX, -pitchW + 3, pitchW - 3),
-        clamp(candY, -pitchH + 2, pitchH - 2)
-      ));
-      
-      // --- Score this candidate ---
-      let score = 0;
-      
-      // 1. Openness: distance to nearest opponent (0-1, higher = more open)
-      let minOppDist = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        const d = vdist(pos, opp.pos);
-        if (d < minOppDist) minOppDist = d;
-      }
-      const open = Math.min(minOppDist / 5.0, 1.0);
-      score += open * (forwardRunMode ? 10.0 : 8.0); // Stronger openness weight in forward run
-      
-      // 2. Forward progress - ★ v9.17.0: Very strong forward bias
-      const forwardGain = (pos.x - carrier.pos.x) * attackDir;
-      if (forwardGain > 0) {
-        const fwdWeight = forwardRunMode ? 15.0 : 8.0; // Much stronger forward weight
-        score += Math.min(forwardGain / 20.0, 1.0) * fwdWeight;
-      } else {
-        score += forwardGain * (forwardRunMode ? 2.0 : 0.5); // Stronger penalty for going backward
-      }
-      
-      // ★ v9.17.0: Bonus for being near opponent DEF line (stretching the defense)
-      const distToDefLine = Math.abs((pos.x - oppDefLineX) * attackDir);
-      if (distToDefLine < 10.0) {
-        score += (10.0 - distToDefLine) / 10.0 * (forwardRunMode ? 8.0 : 4.0);
-      }
-      
-      // 3. Pass lane to carrier is open
-      if (!laneBlocked(st, carrier.pos, pos, me.team)) {
-        score += 5.0;
-      } else {
-        score -= forwardRunMode ? 2.0 : 4.0; // Less penalty in forward run (long pass can lob over)
-      }
-      
-      // 4. ★ v9.18.0: Stay on my side (HARD constraint for width)
-      const sideMatch = (pos.y * mySide > 0) ? 1.0 : 0.0;
-      score += sideMatch * 8.0; // Was 3.0 - much stronger side discipline
-      // Bonus for being near the touchline (using width)
-      const touchlineDist = Math.abs(pos.y);
-      if (touchlineDist > 20.0) score += 3.0; // Reward hugging the sideline
-      // Penalty for drifting to wrong side
-      if (pos.y * mySide < 0) score -= 6.0;
-      
-      // 5. Not too far from carrier (realistic pass distance)
-      const distToCarrier = vdist(pos, carrier.pos);
-      if (distToCarrier > 35.0) score -= 3.0;
-      if (distToCarrier < 5.0) score -= 2.0;
-      if (distToCarrier >= 8.0 && distToCarrier <= 25.0) score += 2.0;
-      
-      // 6. Not too close to teammates (avoid clustering)
-      let minTeammateDist = Infinity;
-      for (const tm of st.pl) {
-        if (tm.team !== me.team || tm.idx === me.idx || tm.isGK) continue;
-        const d = vdist(pos, tm.pos);
-        if (d < minTeammateDist) minTeammateDist = d;
-      }
-      if (minTeammateDist < 4.0) score -= 3.0;
-      
-      // 7. Offside check
-      if (isOffside(st, { ...me, pos } as Player, carrier.pos)) {
-        score -= 50.0;
-      }
-      
-      // 8. Space ahead from this position (can I advance further after receiving?)
-      let spaceAheadFromPos = 15.0;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        const toOpp = vsub(opp.pos, pos);
-        const proj = toOpp.x * attackDir * -1;
-        if (proj > 0 && proj < spaceAheadFromPos) {
-          const lateral = Math.abs(toOpp.y);
-          if (lateral < 4.0) spaceAheadFromPos = proj;
-        }
-      }
-      score += Math.min(spaceAheadFromPos / 8.0, 1.0) * (forwardRunMode ? 5.0 : 3.0);
-      
-      // ★ v9.15.0: Forward run bonus - prefer positions that are ahead of current position
-      if (forwardRunMode) {
-        const progressFromCurrent = (pos.x - me.pos.x) * attackDir;
-        if (progressFromCurrent > 3.0) {
-          score += Math.min(progressFromCurrent / 10.0, 1.0) * 4.0;
-        }
-      }
-      
-      candidates.push({ pos, score });
-    }
-  }
-  
-  // Sort by score and pick the best
-  candidates.sort((a, b) => b.score - a.score);
-  
-  if (candidates.length > 0 && candidates[0].score > 0) {
-    return candidates[0].pos;
-  }
-  
-  // Fallback: move slightly ahead of carrier on my side
-  return pitchClamp(v(
-    carrier.pos.x - attackDir * 5.0,
-    me.home.y * 0.8
-  ));
-}
-
-/** ★ v9.5.0: Evaluate space ahead of a player (how far they can advance without opposition) */
-function spaceAhead(st: State, p: Player): number {
-  const fwdDir = v(-p.team, 0); // Forward direction
-  let minBlockDist = 15.0; // Max check distance
-  for (const opp of st.pl) {
-    if (opp.team === p.team) continue;
-    const toOpp = vsub(opp.pos, p.pos);
-    // Is opponent ahead?
-    const proj = vdot(toOpp, fwdDir);
-    if (proj < 0 || proj > minBlockDist) continue;
-    // Is opponent in the path (within 3m lateral)?
-    const lateral = Math.abs(toOpp.y * fwdDir.x - toOpp.x * fwdDir.y);
-    if (lateral < 3.0 && proj < minBlockDist) {
-      minBlockDist = proj;
-    }
-  }
-  return minBlockDist;
 }
 
 // Inspect the running corridor, including defenders tracking across it.
@@ -1283,279 +1082,109 @@ function confronting(p:Player,d:Player){
     vdot(d.face,r)<-.12*dist && d.motion?.kind!=="slide";
 }
 
-export function bestPass(st: State, idx: number, relaxed: boolean = false): number | null {
-  const me = st.pl[idx];
-  let bestIdx = -1, bestScore = -999;
-  
-  // ★ v9.5.0: Pre-compute passer's pressure level
-  let closestEnemyToPasser = Infinity;
-  let closestEnemyDir = v(0, 0);
-  for (const opp of st.pl) {
-    if (opp.team === me.team) continue;
-    const d = vdist(me.pos, opp.pos);
-    if (d < closestEnemyToPasser) {
-      closestEnemyToPasser = d;
-      closestEnemyDir = vnorm(vsub(opp.pos, me.pos));
-    }
-  }
-  const underPressure = closestEnemyToPasser < PExt.pressurePassThreshold;
-  // Is the enemy in front of the passer? (blocking forward progress)
-  const enemyInFront = underPressure && vdot(closestEnemyDir, v(-me.team, 0)) > 0.3;
-  
-  for (let i = 0; i < st.pl.length; i++) {
-    if (st.pl[i].team !== me.team || i === idx) continue;
-    const tm = st.pl[i];
-    if(!canRecycle(st,me,tm))continue;
-    const dist = vdist(me.pos, tm.pos);
-    // ★ v9.8.0: Minimum 4m to prevent micro-passes that kicker re-intercepts
-    if (dist < 4.0 || dist > 35.0) continue;
-    
-    let score = 0;
-    const gp = (tm.pos.x - me.pos.x) * -me.team;
-    const isForward = gp > 1.0;
-    const isBackward = gp < -1.0;
-    const isLateral = !isForward && !isBackward;
-    
-    // ★ v9.13.0: Anti-pingpong penalty - penalize passing back to the player who just passed to me
-    if (i === st.ball.lastPasserIdx) {
-      score -= 8.0; // Strong penalty for immediate return pass (pingpong)
-    }
-    
-    // Base forward progress bonus - ★ v9.13.0: Increased forward bonus from 1.0 to 1.5
-    if (gp >= 0) {
-      score += gp * 1.5; // Forward progress: strong bonus (was 1.0)
-    } else if (tm.role === "DEF" || tm.isGK) {
-      // ★ v9.10.0: DEF/GK backpass: no distance penalty (buildup recycling is natural)
-      score += Math.max(gp * 0.1, -2.0); // Very mild penalty
-    } else {
-      score += Math.max(gp * 0.5, -5.0); // Other backpasses: halved and capped
-    }
-    
-    // Receiver openness (how free they are from markers)
-    const recvOpenness = openness(st, tm);
-    score += recvOpenness * 3.0;
-    
-    // ★ v9.5.0: Receiver space ahead evaluation
-    const recvSpace = spaceAhead(st, tm);
-    score += Math.min(recvSpace / 5.0, 1.0) * PExt.receiverSpaceBonus;
-    
-    // ★ v9.5.0: Receiver's progressive pass options (can they play forward?)
-    if (receiverHasProgressivePass(st, i, idx)) {
-      score += PExt.receiverPassLaneBonus;
-      // Extra bonus for back-pass to someone who can immediately play forward
-      if (isBackward) {
-        score += PExt.backPassProgressiveBonus;
-      }
-    }
-    
-    const isBlocked = laneBlocked(st, me.pos, tm.pos, me.team);
-    const ax = me.pos.x * (-me.team);
-    const w = PExt.pitchHalfW;
-    const isPhaseA = ax < (w * 0.4);  // v10.0.0: consistent with Phase B threshold
-    if (isBlocked && !isPhaseA) score -= 2.0;
-    if (isOffside(st, tm, me.pos)) score -= 100;
-    
-    // GK diagonal switch
-    if (me.isGK && Math.abs(tm.pos.y) > 3.0) {
-      score += 6.0;
-    }
-    
-    // Attacking third penetration pass
-    const isIntoAttackingThird = (tm.pos.x * -me.team) > (PExt.pitchHalfW / 3);
-    const amINotInAttackingThird = (me.pos.x * -me.team) <= (PExt.pitchHalfW / 3);
-    if (isIntoAttackingThird && amINotInAttackingThird && gp > 0) {
-      if (!isBlocked) {
-        score += 15.0;
-      }
-    }
-    
-    // ★ v9.17.0: Role-based routing — forward-pass priority
-    // MF is the hub but MUST look forward first
-    if (tm.role === "MID") score += 4.0; // Reduced from 6.0 to not over-attract lateral passes
-    
-    // FWD routing: combination play strongly encouraged
-    if (me.role === "FWD" && tm.role === "MID") score += 8.0;   // FWD→MID: layoff
-    if (me.role === "FWD" && tm.role === "DEF") score -= 10.0;  // FWD→DEF: heavily penalized
-    if (me.role === "FWD" && tm.role === "FWD") score += 10.0;  // ★ v9.17.0: FWD→FWD: strong combination play (was 3.0)
-    
-    // MID is the playmaker — MUST prioritize forward passes to FWD
-    if (me.role === "MID" && tm.role === "FWD") score += 18.0;  // ★ v9.17.0: MID→FWD: very strong (was 12.0)
-    if (me.role === "MID" && tm.role === "MID") score += 3.0;   // MID→MID: circulation
-    if (me.role === "MID" && tm.role === "DEF") score += underPressure ? 10.0 : 4.0; // ★ v9.17.0: Reduced backpass bonus (was 7.0)
-    
-    // DEF routing: look forward first, then MID, then CB switch
-    if (me.role === "DEF" && tm.role === "MID") score += 10.0;  // DEF→MID: primary outlet
-    if (me.role === "DEF" && tm.role === "FWD" && !isBlocked) score += 8.0; // ★ v9.17.0: DEF→FWD: long ball encouraged (was 2.0)
-    if (me.role === "DEF" && tm.role === "DEF") {
-      score += 4.0;   // DEF→DEF: CB switch (reduced from 6.0)
-      const onOppositeSide = (me.pos.y * tm.pos.y < 0);
-      if (onOppositeSide && underPressure) {
-        score += 10.0;
-      } else if (onOppositeSide) {
-        score += 4.0;
-      }
-    }
-    
-    // GK buildup
-    if (me.isGK && tm.role === "DEF") score += 12.0;
-    if (me.isGK && tm.role === "MID") score += 8.0;
-    
-    // ★ v9.17.0: Bonus for passing to players near opponent DEF line (high up the pitch)
-    // This rewards passes to FWDs who have pushed forward
-    const tmForwardPos = (tm.pos.x * -me.team); // Higher = more forward
-    if (tmForwardPos > PExt.pitchHalfW * 0.3 && isForward && !isBlocked) {
-      score += 6.0; // Bonus for passing to players in advanced positions
-    }
-    
-    // ★ v9.5.0: Pressure-aware passing
-    if (underPressure) {
-      // Under pressure: strongly prefer any open pass over dribble
-      if (!isBlocked && recvOpenness > 0.2) {
-        score += PExt.pressurePassPriority;
-      }
-      // If enemy is in front, lateral/back passes become very attractive
-      if (enemyInFront && !isForward && !isBlocked) {
-        score += PExt.pressurePassPriority * 0.8;
-      }
-    }
-    
-    // ★ v9.9.0: Pass-and-move bonus - teammate who just passed and is running into space
-    if (tm.passAndMoveTimer > 0) {
-      score += 10.0; // Very strong bonus for pass-and-move target
-    }
-    // ★ v9.19.0: WantsBall bonus - player actively requesting the ball (making a run)
-    if (tm.wantsBall && !isBlocked) {
-      score += 14.0; // Was 12.0 - strong bonus for players showing for the ball
-      // ★ v9.19.0: Extra bonus for OVERTAKING runs (player ahead of carrier making a run)
-      const wantGp = (tm.pos.x - me.pos.x) * -me.team;
-      if (wantGp > 2.0) score += 8.0; // Was 5.0 - forward-running player gets strong attraction
-      if (wantGp > 5.0) score += 6.0; // Deep forward run = even more attractive
-      // ★ v9.19.0: Compound bonus — player in forward space + wants ball + open lane = ideal target
-      if (wantGp > 5.0 && recvSpace > 5.0) {
-        score += 10.0; // Was 8.0 - very strong compound bonus for player deep in space
-      }
-      // ★ v9.19.0: FWD/wide MID making overtaking run = highest priority pass target
-      if (wantGp > 3.0 && (tm.role === "FWD" || Math.abs(tm.home.y) > 15.0)) {
-        score += 8.0; // Extra bonus for FWD/wide players making forward runs
-      }
-    }
-    
-    // ★ v9.13.0: "Vision" bonus — reward passes that advance the ball significantly
-    // This ensures the team looks for forward passes to players in space, not just safe sideways passes
-    if (isForward && recvSpace > 5.0 && recvOpenness > 0.4 && !isBlocked) {
-      // Forward pass to open player with space ahead = great vision
-      const visionBonus = Math.min(gp / 8.0, 1.0) * Math.min(recvSpace / 8.0, 1.0) * 10.0;
-      score += visionBonus;
-    }
-    
-    // ★ v9.5.0: Lateral pass bonus (switch of play)
-    if (isLateral && Math.abs(tm.pos.y - me.pos.y) > 8.0) {
-      // Wide lateral pass to switch play
-      if (!isBlocked) {
-        score += PExt.lateralPassBonus + recvSpace * 0.3;
-      }
-    }
-    
-    if(isBackward){
-      score-=Math.min(14,-gp*.65)+(tm.isGK?5:0);
-      if(closestEnemyToPasser<2.5 && !isBlocked)score+=recvOpenness*4;
-    }
-
-    if (score > bestScore) { bestScore = score; bestIdx = i; }
-  }
-  
-  if (bestScore < -8.0) return null;
-  
-  return bestIdx === -1 ? null : bestIdx;
+// Use the same projected receiving point for selection and delivery.
+function participates(st:State,p:Player){
+  return !st.scenarioActiveIdxs || st.scenarioActiveIdxs.has(p.idx);
 }
 
-// ★ v9.10.0: Find a DEF/GK behind the player to backpass to (for MF secondary movement)
-function findBackpassTarget(st: State, idx: number): number | null {
-  const me = st.pl[idx];
-  let bestIdx = -1;
-  let bestScore = -999;
-  
-  for (let i = 0; i < st.pl.length; i++) {
-    if (st.pl[i].team !== me.team || i === idx) continue;
-    const tm = st.pl[i];
-    if(!canRecycle(st,me,tm))continue;
-    // Only consider DEF and GK as backpass targets
-    if (tm.role !== "DEF" && !tm.isGK) continue;
-    const dist = vdist(me.pos, tm.pos);
-    if (dist < 4.0 || dist > 30.0) continue;
-    // Must be behind me (toward own goal)
-    const gp = (tm.pos.x - me.pos.x) * -me.team;
-    if (gp > -2.0) continue; // Must be at least 2m behind
-    
-    let score = 0;
-    score += openness(st, tm) * 5.0; // Prioritize open defenders
-    if (!laneBlocked(st, me.pos, tm.pos, me.team)) score += 10.0;
-    if (tm.role === "DEF") score += 5.0;
-    if (tm.isGK) score += 2.0;
-    
-    if (score > bestScore) { bestScore = score; bestIdx = i; }
+function defenceLine(st:State,team:number){
+  let last=-Infinity,second=-Infinity;
+  for(const p of st.pl){
+    if(p.team===team||!participates(st,p))continue;
+    const x=-team*p.pos.x;
+    if(x>last){second=last;last=x}else second=Math.max(second,x);
   }
-  
-  return bestIdx === -1 ? null : bestIdx;
+  return Number.isFinite(second)?Math.max(0,second):PExt.pitchHalfW;
 }
 
-export function bestLongPass(st: State, idx: number): number | null {
-  const me = st.pl[idx];
-  let bestIdx = -1, bestScore = -999;
-  
-  for (let i = 0; i < st.pl.length; i++) {
-    if (st.pl[i].team !== me.team || i === idx) continue;
-    const tm = st.pl[i];
-    if(!canRecycle(st,me,tm))continue;
-    const dist = vdist(me.pos, tm.pos);
-    // ★ v9.15.0: Reduced minimum distance to 14m for lofted passes
-    if (dist < 14.0 || dist > PExt.longPassMaxDist) continue;
-    
-    let score = 0;
-    const gp = (tm.pos.x - me.pos.x) * -me.team;
-    score += gp * 1.5;
-    score += openness(st, tm) * 3.0; // Increased from 2.0
-    if (isOffside(st, tm, me.pos)) score -= 100;
-    
-    // ★ v9.13.0: Strong bonus for long pass to player who wants ball in space
-    if (tm.wantsBall) {
-      score += 8.0; // Big bonus for player actively seeking the ball
-    }
-    
-    // ★ v9.13.0: Space ahead bonus for long pass target
-    const recvSpace = spaceAhead(st, tm);
-    if (recvSpace > 5.0) {
-      score += Math.min(recvSpace / 6.0, 1.0) * 5.0;
-    }
-    
-    if (score > bestScore) { bestScore = score; bestIdx = i; }
+function leadPoint(p:Player,q:Player){
+  const run=vsub(q.tgt,q.pos),length=vlen(run);
+  const lead=clamp(vdot(q.vel,vnorm(run))*.38,0,Math.min(length,vdist(p.pos,q.pos)*.16,3));
+  return pitchClamp(vadd(q.pos,vscl(vnorm(run),lead)));
+}
+
+function passingLane(st:State,p:Player,target:V){
+  const d=vsub(target,p.pos),length=vlen(d),axis=vnorm(d);
+  let clearance=9,space=10;
+  for(const q of st.pl){
+    if(q.team===p.team||!participates(st,q))continue;
+    const along=vdot(vsub(q.pos,p.pos),axis);
+    const next=vadd(q.pos,vscl(q.vel,clamp(along/17,0,.44)));
+    space=Math.min(space,vdist(q.pos,target),vdist(next,target));
+    if(along<.45||along>length-.6)continue;
+    const across=(point:V)=>vdot(vsub(point,p.pos),vperp(axis));
+    const a=across(q.pos),b=across(next);
+    clearance=Math.min(clearance,a*b<=0?0:Math.min(Math.abs(a),Math.abs(b)));
   }
-  
-  return bestIdx === -1 ? null : bestIdx;
+  return {length,clearance,space};
+}
+
+function passOption(st:State,p:Player,onlyAir=false,relaxed=false){
+  let best:{target:Player;air:boolean;value:number}|undefined;
+  const f=-p.team,line=defenceLine(st,p.team),pressure=runningLane(st,p).near;
+  for(const q of st.pl){
+    if(q===p||q.team!==p.team||!participates(st,q)||!canRecycle(st,p,q))continue;
+    if(f*q.pos.x>Math.max(line,f*p.pos.x)+PExt.offsideMargin)continue;
+    const to=leadPoint(p,q),gain=f*(to.x-p.pos.x);
+    const {length,clearance,space}=passingLane(st,p,to);
+    if(length<4||length>45||space<.95)continue;
+    const switchPlay=p.pos.y*q.pos.y<0 && Math.abs(to.y-p.pos.y)>27;
+    const cross=f*p.pos.x>31&&Math.abs(p.pos.y)>14&&f*to.x>34&&Math.abs(to.y)<11;
+    const air=onlyAir||length>28||clearance<.94;
+    if(air && (length<15 || gain<0&&!cross&&!switchPlay ||
+      (!onlyAir&&!cross&&!switchPlay&&space<4.5)))continue;
+    const next=runningLane(st,q);
+    // Reward an available next action, not distance alone.
+    let value=3+Math.min(space,6)*.8+Math.min(next.room,8)*.42+
+      clamp(gain,-12,11)*.42-Math.abs(length-12)*.28;
+    if(air)value-=6.5;
+    else value+=Math.min(clearance,3)*.6;
+    if(q.role==="MID" && f*p.pos.x<16)value+=1.8;
+    if(q.passAndMoveTimer>0&&gain>2)value+=3;
+    if(q.idx===st.ball.lastPasserIdx&&gain<2)value-=5;
+    if(q.isGK)value-=4;
+    if(pressure<2.6)value+=2;
+    if(cross)value+=6;
+    if(switchPlay&&space>5)value+=4;
+    if(q.wantsBall&&gain>2)value+=1.6;
+    if(/De Bruyne|Modri/.test(p.cardNameEn??"")&&gain>6)value+=1.6;
+    if(!best||value>best.value)best={target:q,air,value};
+  }
+  return best && (relaxed||best.value>1)?best:undefined;
+}
+
+export function bestPass(st:State,idx:number,relaxed=false):number|null{
+  return passOption(st,st.pl[idx],false,relaxed)?.target.idx??null;
+}
+
+export function bestLongPass(st:State,idx:number):number|null{
+  return passOption(st,st.pl[idx],true)?.target.idx??null;
+}
+
+function supportAfterPass(st:State,p:Player,q:Player){
+  if(p.isGK)return;
+  const f=-p.team,side=Math.sign(p.pos.y-q.pos.y)||Math.sign(p.home.y)||1;
+  const deep=p.role!=="DEF"&&f*(q.pos.x-p.pos.x)<3;
+  const advance=deep?9:p.role==="DEF"?3:6;
+  const x=Math.min(f*p.pos.x+advance,Math.max(f*q.pos.x,defenceLine(st,p.team)-1));
+  let best=-Infinity;
+  for(const shift of [side*3,-side*3,0]){
+    const to=pitchClamp(v(f*x,clamp(p.pos.y+shift,-31,31)));
+    const lane=passingLane(st,q,to);
+    const value=Math.min(5,lane.space)+Math.min(3,lane.clearance)-Math.abs(lane.length-12)*.35;
+    if(value>best){best=value;p.passAndMoveTarget=to}
+  }
+  p.passAndMoveTimer=deep?2.3:1.65;
+  p.tgt=p.passAndMoveTarget;p.act="move";p.wantsBall=true;
 }
 
 export function doPassTo(st: State, idx: number, targetIdx: number) {
   const me = st.pl[idx];
   const tm = st.pl[targetIdx];
-  let tp = { ...tm.pos };
-  
-  const passDist = vdist(me.pos, tm.pos);
-  
-  // ★ v9.15.0: Auto-convert to lofted long pass when distance > 16m and target is ahead
-  // Long-distance passes on the ground are unrealistic; they should be lofted
-  const gp = (tm.pos.x - me.pos.x) * -me.team;
-  if (passDist > 16.0 && gp > 2.0) {
-    doLongPassTo(st, idx, targetIdx);
-    return;
-  }
-  
-  // ★ v9.4.0: Lead pass - aim slightly ahead of moving teammate
-  if (tm.act === "move" || tm.act === "carry") {
-    const lead = vnorm(vsub(tm.tgt, tm.pos));
-    const leadDist = Math.min(passDist * 0.08, 1.5); // Subtle lead
-    tp = vadd(tp, vscl(lead, leadDist));
-  }
-  
+  const tp=leadPoint(me,tm);
+  const passDist=vdist(me.pos,tm.pos);
+  if(passDist>28){doLongPassTo(st,idx,targetIdx);return}
+
   // ★ v10.2.0: Per-player pass accuracy
   const pPassAcc2 = PExt.passAccuracy * (me.cardMods?.passAccuracy ?? 1.0);
   let baseErr = (1 - Math.min(pPassAcc2, 0.99)) * 1.5;
@@ -1577,102 +1206,10 @@ export function doPassTo(st: State, idx: number, targetIdx: number) {
   
   // ★ v9.8.0: Physics-based pass speed calculation
   const targetDist = vdist(me.pos, tp);
-  const neededSpeed = targetDist * 0.9;
-  const overshootFactor = 1.25;
-  let passSpd = Math.max(6.0, Math.min(22.0, neededSpeed * overshootFactor));
-  
+  const passSpd=clamp(6.5+targetDist*.49,9,22);
   kick(st, idx, passSpd, false, tp, false, baseErr);
   
-  // ★ v9.11.0: Enhanced pass-and-move - after passing, run forward into space
-  // Key principle: pass then move into space to become a receiving option
-  const attackDir = -me.team;
-  const isBackpass = (tm.pos.x * attackDir) < (me.pos.x * attackDir); // target is behind me
-  
-  if (!me.isGK && me.role === "FWD") {
-    // FWD: After backpass to MF/DEF, make a deep run into enemy territory
-    if (isBackpass) {
-      // Deep run forward after laying off - this is the key buildup move
-      const deepRunDist = 10.0 + rng(0, 4.0);
-      const lateralShift = rng(-5.0, 5.0);
-      const runTarget = pitchClamp(v(
-        me.pos.x + attackDir * deepRunDist,
-        me.pos.y + lateralShift
-      ));
-      let nearestOpp = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        nearestOpp = Math.min(nearestOpp, vdist(runTarget, opp.pos));
-      }
-      if (nearestOpp > 3.0) {
-        me.passAndMoveTimer = 1.8; // Longer run time for deep runs
-        me.passAndMoveTarget = runTarget;
-        me.wantsBall = true; // Signal that I want the ball back
-      }
-    } else {
-      // Forward pass: short forward burst to stay in play
-      const fwdOffset = 5.0 + rng(0, 3.0);
-      const runTarget = pitchClamp(v(
-        me.pos.x + attackDir * fwdOffset,
-        me.pos.y + rng(-3.0, 3.0)
-      ));
-      let nearestOpp = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        nearestOpp = Math.min(nearestOpp, vdist(runTarget, opp.pos));
-      }
-      if (nearestOpp > 3.5) {
-        me.passAndMoveTimer = 1.0;
-        me.passAndMoveTarget = runTarget;
-      }
-    }
-  } else if (!me.isGK && me.role === "MID") {
-    // MID: After backpass to DEF, push forward into attacking space to receive
-    if (isBackpass) {
-      // Key buildup: pass back then advance to create passing lane
-      const advanceDist = 6.0 + rng(0, 3.0);
-      const lateralShift = rng(-4.0, 4.0);
-      const runTarget = pitchClamp(v(
-        me.pos.x + attackDir * advanceDist,
-        me.pos.y + lateralShift
-      ));
-      let nearestOpp = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        nearestOpp = Math.min(nearestOpp, vdist(runTarget, opp.pos));
-      }
-      if (nearestOpp > 3.0) {
-        me.passAndMoveTimer = 1.5;
-        me.passAndMoveTarget = runTarget;
-        me.wantsBall = true;
-      }
-    } else {
-      // Forward pass: continue forward movement
-      const fwdOffset = 4.0 + rng(0, 2.0);
-      const runTarget = pitchClamp(v(
-        me.pos.x + attackDir * fwdOffset,
-        me.pos.y + rng(-2.0, 2.0)
-      ));
-      let nearestOpp = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        nearestOpp = Math.min(nearestOpp, vdist(runTarget, opp.pos));
-      }
-      if (nearestOpp > 3.5) {
-        me.passAndMoveTimer = 1.0;
-        me.passAndMoveTarget = runTarget;
-      }
-    }
-  } else if (me.role === "DEF" && !me.isGK) {
-    // DEF: After passing, push up slightly to compress the team shape
-    const pushDist = isBackpass ? 1.5 : 3.0;
-    const pushTarget = pitchClamp(v(
-      me.pos.x + attackDir * pushDist,
-      me.pos.y
-    ));
-    me.passAndMoveTimer = 0.8;
-    me.passAndMoveTarget = pushTarget;
-  }
-  
+  supportAfterPass(st,me,tm);
   // v8.8.2: Track pass attempt
   const team = me.team === -1 ? 'blue' : 'red';
   st.stats.passAttempts[team]++;
@@ -1696,14 +1233,7 @@ export function doPassTo(st: State, idx: number, targetIdx: number) {
 export function doLongPassTo(st: State, idx: number, targetIdx: number) {
   const me = st.pl[idx];
   const tm = st.pl[targetIdx];
-  let tp = { ...tm.pos };
-  
-  if (tm.act === "move") {
-    const lead = vnorm(vsub(tm.tgt, tm.pos));
-    const pd = vdist(me.pos, tm.pos);
-    tp = vadd(tp, vscl(lead, Math.min(pd * 0.15, 2.0)));
-  }
-  
+  const tp=leadPoint(me,tm);
   // v9.2.0: Set intendedReceiverIdx BEFORE kick() so it's not overwritten
   st.ball.intendedReceiverIdx = targetIdx;
   st.ball.lastPasserIdx = idx; // Track passer for anti-pingpong
@@ -1732,6 +1262,7 @@ export function doLongPassTo(st: State, idx: number, targetIdx: number) {
   const totalErr = baseErr + distErr + footErr;
   
   kick(st, idx, lpSpeed, false, tp, true, totalErr);
+  supportAfterPass(st,me,tm);
   
   // ★ v9.15.0: Mark ball as lofted long pass for trap difficulty calculation
   st.ball.lob = 1.0;
@@ -1844,27 +1375,6 @@ export function doCross(st: State, idx: number) {
 export function decideHasBall(st: State, idx: number) {
   const me = st.pl[idx];
   const gc = v(-me.team * PExt.pitchHalfW, 0);
-  
-  // ★ v8.7.1: Decision logging (1% sample) - will be updated at the end
-  let chosenAction = "unknown";
-  let targetIdx = -1;
-  const shouldLog = Math.random() < 0.01;
-  
-  // ★ v8.7.3: GK bait COMPLETELY DISABLED for testing
-  // if (me.isGK && st.ball.holdT < 0.5) {
-  //   let minEnemyDist = Infinity;
-  //   for (const e of st.pl) {
-  //     if (e.team === me.team) continue;
-  //     const d = vdist(me.pos, e.pos);
-  //     if (d < minEnemyDist) minEnemyDist = d;
-  //   }
-  //   // If enemy is far, wait to draw opponent FW (max 0.5s)
-  //   if (minEnemyDist > 8.0) {
-  //     me.act = "idle";
-  //     chosenAction = "idle-GKbait";
-  //     return;
-  //   }
-  // }
   
   // ★ v11.25.0: GK catch/hold - realistic distribution with situational awareness
   if (me.isGK) {
@@ -2132,1322 +1642,169 @@ export function decideHasBall(st: State, idx: number) {
     return;
   }
 
-  // ★ v10.0.0: SHOT PRIORITY - if close to goal, shoot before anything else
-  if (!me.isGK) {
-    const distToGoalEarly = vdist(me.pos, gc);
-    const axEarly = me.pos.x * (-me.team);
-    // ★ v11.31.0: Reduced from 35m to 27m; penalty area (≤16.5m) always shoots if angle OK
-    const inPenArea = distToGoalEarly <= 16.5;
-    // Outside the area favour building the attack when the lane is blocked.
-    const lane=vnorm(vsub(gc,me.pos));
-    const blocked=st.pl.some(q=>{
-      if(q.team===me.team||q.isGK)return false;
-      const rel=vsub(q.pos,me.pos),along=vdot(rel,lane);
-      return along>0 && along<distToGoalEarly && Math.abs(vdot(rel,vperp(lane)))<1.1;
-    });
-    if ((inPenArea || (!blocked && distToGoalEarly < 22 && st.ball.holdT>.45)) && axEarly > 5.0) {  // In opponent half (5m+), within 27m or in pen area
-      const toGoal = vsub(gc, me.pos);
-      const angle = Math.abs(Math.atan2(toGoal.y, toGoal.x * -me.team) * (180 / Math.PI));
-      let shotAngle = 90;
-      if (distToGoalEarly <= 8.0) shotAngle = 90;
-      else if (distToGoalEarly <= 14.0) shotAngle = 80;  // v11.31.0: Wider angle in pen area
-      else if (distToGoalEarly <= 22.0) shotAngle = 65;  // v11.31.0: Slightly wider
-      else shotAngle = 45;  // v11.31.0: Slightly wider for 22-27m range
-      if (angle < shotAngle) {
-        // ★ v11.33.0: Distance-scaled accuracy (farther = less accurate)
-        const pSADistScale = Math.pow(Math.max(distToGoalEarly, 8.0) / 12.0, 2.0);
-        const pSA = (1 - PExt.shotAccuracy * (me.cardMods?.shotAccuracy ?? 1.0)) * 2.5 * pSADistScale;
-        const t = v(gc.x, gc.y + rng(-pSA, pSA));
-        kick(st, idx, PExt.shotSpeed, true, t);
-        chosenAction = "shot-priority";
-        return;
-      }
+  const b=st.ball,f=-me.team,x=f*me.pos.x,y=Math.abs(me.pos.y),goal=vdist(me.pos,gc);
+  const lane=runningLane(st,me),name=me.cardNameEn??"";
+  const wide=y>16,runner=/Henry|Mitoma|Saka|Vinícius|Kubo|Messi/.test(name);
+  const control=me.footParams.ballControl/10;
+  const forward=v(f,0);
+  const option=passOption(st,me);
+  // Preserve the escape direction after the plant unless a covering defender
+  // cuts it off. The opponent just beaten may still be close behind.
+  const exit=me.breakout;
+  if(exit && b.holdT<exit.until && x<48){
+    const to=pitchClamp(vadd(me.pos,vscl(exit.dir,5)));
+    const path=passingLane(st,me,to);
+    if(path.clearance>1.03 && path.space>1.4 && path.length>3){
+      me.act="carry";me.tgt=to;return;
     }
+    me.breakout=undefined;
   }
 
-  // Accelerate through open grass. Recheck at every tactical tick so an
-  // approaching defender, a shooting chance or a closed lane ends the run.
-  const lane=runningLane(st,me);
-  if(lane.near>3.3 && lane.room>5 && vdist(me.pos,gc)>16 &&
-     st.ball.holdT<(me.role==="DEF"?1.55:2.25)){
-    me.act="carry";
-    me.tgt=pitchClamp(vadd(me.pos,v(-me.team*Math.min(11,lane.room-1),0)));
+  // Compare a shot, a pass, and a carry on the same scale.
+  const toGoal=vnorm(vsub(gc,me.pos));
+  const blocked=st.pl.some(q=>{
+    if(q.team===me.team || q.isGK || !participates(st,q))return false;
+    const delta=vsub(q.pos,me.pos),along=vdot(delta,toGoal);
+    return along>0 && along<goal && Math.abs(vdot(delta,vperp(toGoal)))<1;
+  });
+  const angle=(PExt.pitchHalfW-x)/Math.max(1,goal);
+  const shot=goal<23 && angle>.53 ?
+    20-goal*.83-(1-angle)*16-(blocked?10:0)
+    +((me.cardMods?.shotAccuracy??1)-1)*8: -Infinity;
+  const draw=wide&&x>-8&&x<44&&!me.duelRest&&lane.near>1.6&&lane.near<6&&
+    st.pl.filter(q=>q.team!==me.team&&!q.isGK&&participates(st,q)&&vdist(q.pos,me.pos)<6).length===1;
+  const free=lane.room>5 && lane.near>3.3;
+  const settle=free && b.holdT<(me.role==="DEF"?1.65:2.35);
+  const carry=4+Math.min(8,lane.room)*.78+control*2+(runner?1.3:0)
+    +(draw&&b.holdT<1.65?8:0)+(settle?8:0)-Math.max(0,b.holdT-1.6)*3;
+  // Take time to open the hips, unless a first-time layoff or an urgent
+  // outlet is available. Keep the ball on the side away from pressure.
+  const urgent=lane.near<1.1;
+  const wall=option && option.target.passAndMoveTimer>0 && option.value>15 && (option.target.pos.x-me.pos.x)*f>3 && !free;
+  const scan=urgent?1.1:wall?.52:lane.near<2.4?1.95:2.85;
+  const build=x<12 && lane.near>2.5 && !wall && me.role!=="FWD";
+  const pass=(option?.value??-Infinity)-(b.holdT<scan?15:0);
+  if(shot>Math.max(pass,carry,7) || (goal<8 && angle>.55 && !blocked)){
+    const keeper=st.pl.find(q=>q.isGK&&q.team!==me.team);
+    const far=(keeper?.pos.y??me.pos.y)>0?-1:1;
+    const balance=vdot(me.face,vnorm(vsub(gc,me.pos)));
+    const spread=(2.1+goal*.33+(1-balance)*2.2+Math.max(0,2.2-lane.near))/(me.cardMods?.shotAccuracy??1);
+    kick(st,idx,PExt.shotSpeed,true,v(gc.x,far*1.28+rng(-spread,spread)));
     return;
   }
-
-  // Draw a single marker on the wing before committing to a move.
-  if(Math.abs(me.pos.y)>17 && -me.team*me.pos.x>-8 && -me.team*me.pos.x<45 &&
-      !me.duelRest && st.ball.holdT<1.65 && lane.near>1.65 && lane.near<6 &&
-      st.pl.filter(q=>q.team!==me.team && !q.isGK && vdist(q.pos,me.pos)<6).length===1){
-    me.act="carry";
-    me.tgt=pitchClamp(vadd(me.pos,v(-me.team*4,0)));
+  if(!free && !draw && !urgent && b.holdT<(build?2.5:scan) && option && !wall){
+    const nearest=st.pl.filter(q=>q.team!==me.team && participates(st,q))
+      .sort((a,c)=>vdist(a.pos,me.pos)-vdist(c.pos,me.pos))[0];
+    const away=nearest?vnorm(vsub(me.pos,nearest.pos)):forward;
+    const open=vnorm(vadd(away,vscl(vnorm(vsub(option.target.pos,me.pos)),.6)));
+    me.act="carry";me.tgt=pitchClamp(vadd(me.pos,vscl(open,1.3)));return;
+  }
+  if(option && pass>=carry && (b.holdT>=scan || urgent && b.holdT>1.02 || wall && b.holdT>.22)){
+    if(option.air)doLongPassTo(st,idx,option.target.idx);
+    else doPassTo(st,idx,option.target.idx);
     return;
   }
-
-  if (me.act === "carry") {
-    let closestEnemy = Infinity;
-    let closestEnemyPos = v(0, 0);
-    for (const p of st.pl) {
-      if (p.team === me.team) continue;
-      const d = vdist(me.pos, p.pos);
-      if (d < closestEnemy) { closestEnemy = d; closestEnemyPos = p.pos; }
-    }
-    
-    // ★ v9.13.0: Space-aware carry windows - longer when space ahead
-    const carryTime = st.ball.holdT;
-    const spaceAheadCarrier = spaceAhead(st, me);
-    // ★ v9.21.0: Extended carry windows when path to goal is clear
-    let maxCarryTime: number;
-    if (me.role === "FWD") {
-      maxCarryTime = spaceAheadCarrier > 10.0 ? 2.5 : spaceAheadCarrier > 7.0 ? 1.8 : spaceAheadCarrier > 4.0 ? 1.2 : 0.6;
-    } else if (me.role === "MID" && Math.abs(me.home.y) > 15.0) {
-      maxCarryTime = spaceAheadCarrier > 10.0 ? 2.0 : spaceAheadCarrier > 7.0 ? 1.4 : spaceAheadCarrier > 4.0 ? 0.9 : 0.5;
-    } else if (me.role === "MID") {
-      maxCarryTime = spaceAheadCarrier > 8.0 ? 1.0 : spaceAheadCarrier > 5.0 ? 0.6 : 0.4;
-    } else {
-      maxCarryTime = spaceAheadCarrier > 8.0 ? 0.5 : 0.3;
-    }
-    
-    // ★ v9.21.0: Hard limit extended for clear-path carries
-    const hardLimit = me.role === "FWD" ? 3.0 : me.role === "MID" ? 2.2 : 1.2;
-    if (carryTime > hardLimit) {
-      const passTgt = bestPass(st, idx);
-      if (passTgt !== null) {
-        doPassTo(st, idx, passTgt);
-        return;
-      }
-      // No pass available: forced dribble to break out
-      doDribble(st, idx);
-      return;
-    }
-    
-    // ★ v9.15.0: During carry, check for proactive long pass to wide player making run
-    if (carryTime > 0.15 && !me.isGK) {
-      let bestLPTarget: number | null = null;
-      let bestLPScore = 0;
-      for (let i = 0; i < st.pl.length; i++) {
-        const tm = st.pl[i];
-        if (tm.team !== me.team || i === idx) continue;
-        if (!tm.wantsBall) continue;
-        const isWide = Math.abs(tm.home.y) > 15.0 || (tm.role === "FWD" && me.role !== "FWD");
-        if (!isWide) continue;
-        const dist = vdist(me.pos, tm.pos);
-        if (dist < 10.0 || dist > 40.0) continue;
-        const gp = (tm.pos.x - me.pos.x) * -me.team;
-        if (gp < 2.0) continue;
-        const op = openness(st, tm);
-        if (op < 1.5) continue;
-        const score = gp * 1.5 + op * 2.0 + 8.0;
-        if (score > bestLPScore) { bestLPScore = score; bestLPTarget = i; }
-      }
-      if (bestLPTarget !== null && bestLPScore > 10.0 && Math.random() < 0.18) {
-        doLongPassTo(st, idx, bestLPTarget);
-        return;
-      }
-    }
-    
-    // ★ v9.14.0: Check for pass after grace period
-    // FWD with space: lower pass probability to allow carry advancement
-    // But ALWAYS prefer FORWARD passes over backward ones
-    const graceTime = me.role === "FWD" ? 0.40 : 0.30;
-    if (carryTime > graceTime) {
-      const passTgt = bestPass(st, idx);
-      if (passTgt !== null) {
-        const timeRatio = Math.min(1.0, carryTime / maxCarryTime);
-        const passGp = (st.pl[passTgt].pos.x - me.pos.x) * -me.team;
-        const passIsForward = passGp > 2.0;
-        
-        let passProb: number;
-        if (me.role === "FWD" && spaceAheadCarrier > 5.0) {
-          // FWD with space: prefer forward passes, resist backward ones
-          if (passIsForward) {
-            passProb = 0.50 + timeRatio * 0.40; // Eagerly pass forward
-          } else {
-            passProb = 0.10 + timeRatio * 0.25; // Resist backward passes
-          }
-        } else if (me.role === "MID" && Math.abs(me.home.y) > 15.0 && spaceAheadCarrier > 5.0) {
-          if (passIsForward) {
-            passProb = 0.45 + timeRatio * 0.40;
-          } else {
-            passProb = 0.20 + timeRatio * 0.30;
-          }
-        } else {
-          passProb = 0.55 + timeRatio * 0.35;
-        }
-        const pressureBoost = closestEnemy < 5.0 ? 0.30 : 0;
-        if (Math.random() < Math.min(0.98, passProb + pressureBoost)) {
-          doPassTo(st, idx, passTgt);
-          return;
-        }
-      }
-    }
-    
-    // Enemy in front and close - must pass
-    const toEnemyDir = closestEnemy < 20 ? vnorm(vsub(closestEnemyPos, me.pos)) : v(0, 0);
-    const fwdDir = v(-me.team, 0);
-    const enemyInFrontOfCarrier = closestEnemy < 5.0 && vdot(toEnemyDir, fwdDir) > 0.2;
-    
-    if (enemyInFrontOfCarrier) {
-      const escapeTgt = bestPass(st, idx);
-      if (escapeTgt !== null) {
-        doPassTo(st, idx, escapeTgt);
-        return;
-      }
-    }
-    
-    // ★ v9.13.0: Continue carry when space ahead - more aggressive for FWD/Wide MF
-    if (closestEnemy > 5.0 && carryTime < maxCarryTime && spaceAheadCarrier > 4.0) {
-      const toGoalDir = vnorm(vsub(gc, me.pos));
-      me.tgt = pitchClamp(vadd(me.pos, vscl(toGoalDir, 12.0)));
-      return;
-    }
-    
-    // Carry time exceeded or enemy close - fall through to normal decision
-  }
-  
-  // ★ v8.7.3: CB baiting COMPLETELY DISABLED for testing
-  // if (me.role === "DEF" && me.team * me.pos.x > 0 && st.ball.holdT < 0.5) {
-  //   let closestEnemy = Infinity;
-  //   for (const p of st.pl) {
-  //     if (p.team === me.team) continue;
-  //     const d = vdist(me.pos, p.pos);
-  //     if (d < closestEnemy) closestEnemy = d;
-  //   }
-  //   
-  //   if (closestEnemy > 6.0) {
-  //     me.act = "idle";
-  //     me.tgt = { ...me.pos };
-  //     chosenAction = "idle-CBbait";
-  //     return; // Stand still to bait press (max 0.5s)
-  //   }
-  // }
-  
-  // ★ v9.2.0: Compute common variables first
-  const distToGoal = vdist(me.pos, gc);
-  const ax = me.pos.x * (-me.team);
-  const w = PExt.pitchHalfW;
-  const isPhaseA = ax < (w * 0.4);  // v10.0.0: Phase A = own half + midfield (ax < 21m)
-  const isPhaseB = ax >= (w * 0.4);  // v10.0.0: Phase B = attacking half (ax >= 21m, was 2/3=35m)
-  
-  // ★ Stack resolution: Force long kick when stack detected (HIGHEST PRIORITY)
-  if (st.stackDetection.isStacked) {
-    const forwardDir = v(-me.team + rng(-0.3, 0.3), rng(-0.5, 0.5));
-    const kickTarget = vadd(me.pos, vscl(vnorm(forwardDir), 8.0));
-    kick(st, idx, PExt.longPassSpeed, false, pitchClamp(kickTarget), true);
-    st.stackDetection.isStacked = false;
-    st.stackDetection.stableTime = 0;
-    return;
-  }
-  
-  // Check if stuck: holdT >= 0.5s AND no progress
-  const axAdvance = ax - st.ball.holdAX0;
-  const isStuck = st.ball.holdT >= 0.5 && axAdvance < 0.25;
-  
-  if (isStuck) {
-    // Stuck - force pass first, then carry
-    const stuckTgt = bestPass(st, idx, true);
-    if (stuckTgt !== null) {
-      doPassTo(st, idx, stuckTgt);
-      chosenAction = "pass-forced";
-      return;
-    }
-    // No pass available - try forced carry
-    const toGoalDir = vnorm(vsub(gc, me.pos));
-    const relaxedMinConeDist = 2.0;
-    let closestInCone = Infinity;
-    for (const p of st.pl) {
-      if (p.team === me.team) continue;
-      const toOpp = vsub(p.pos, me.pos);
-      const dist = vlen(toOpp);
-      if (dist > 10.0) continue;
-      const angle = vang(toGoalDir, toOpp);
-      if (angle < 60) {
-        if (dist < closestInCone) closestInCone = dist;
-      }
-    }
-    if (closestInCone >= relaxedMinConeDist) {
-      me.act = "carry";
-      me.tgt = pitchClamp(vadd(me.pos, vscl(toGoalDir, 18.0)));
-      me.face = toGoalDir;
-      chosenAction = "carry-forced";
-      return;
+  const inward=wide && x>24 && !/Mitoma/.test(name) ? -.45*Math.sign(me.pos.y):0;
+  let dir=vnorm(v(f,inward));
+  if(!free&&!draw&&lane.room<4){
+    const lateral=vperp(forward);
+    let best=-Infinity;
+    for(const side of [-1,1]){
+      const d=vnorm(vadd(vscl(forward,x>46?-.35:.55),vscl(lateral,side)));
+      const to=pitchClamp(vadd(me.pos,vscl(d,5)));
+      const path=passingLane(st,me,to);
+      const score=path.space+Math.min(3,path.clearance)+path.length-Math.abs(to.y)*.12;
+      if(score>best){best=score;dir=d}
     }
   }
-  
-  // ★ v8.7: Phase B (finish): Shot-first evaluation
-  if (isPhaseB) {
-    if (st.ball.phaseBBlockedPassStreak >= 3 && distToGoal < 8.2) {
-      const toGoal = vsub(gc, me.pos);
-      const angle = Math.abs(Math.atan2(toGoal.y, toGoal.x * -me.team) * (180 / Math.PI));
-      if (angle < 60) {
-        // ★ v11.33.0: Distance-scaled accuracy
-        const pSADistScale0 = Math.pow(Math.max(distToGoal, 8.0) / 12.0, 2.0);
-        const pSA = (1 - PExt.shotAccuracy * (me.cardMods?.shotAccuracy ?? 1.0)) * 2.5 * pSADistScale0;
-        const t = v(gc.x, gc.y + rng(-pSA, pSA));
-        kick(st, idx, PExt.shotSpeed, true, t);
-        if (me.team === -1) st.stats.forcedShotsFromBlocked.blue++
-        else st.stats.forcedShotsFromBlocked.red++;
-        st.ball.phaseBBlockedPassStreak = 0;
-        chosenAction = "shot-forced";
-        return;
-      }
-    }
-    
-    // v10.0.0: Extended shot range with wider angle limits
-    // v11.31.0: shotRange reduced to 27m; pen area (≤16.5m) always allowed
-    const shouldPrioritizeShot = distToGoal < PExt.shotRange || distToGoal <= 16.5;
-    if (shouldPrioritizeShot) {
-      const toGoal = vsub(gc, me.pos);
-      const angle = Math.abs(Math.atan2(toGoal.y, toGoal.x * -me.team) * (180 / Math.PI));
-      let allowedAngle = 45;  // v10.0.0: wider base angle
-      if (distToGoal <= 5.0) allowedAngle = 90;
-      else if (distToGoal <= 10.0) allowedAngle = 80;  // v11.31.0: Wider in pen area
-      else if (distToGoal <= 16.5) allowedAngle = 70;  // v11.31.0: Pen area edge
-      else if (distToGoal <= 22.0) allowedAngle = 60;
-      else if (distToGoal <= 28.0) allowedAngle = 45;
-      else allowedAngle = 35;  // Long range shots
-      
-      if (angle < allowedAngle) {
-        // ★ v11.33.0: Distance-scaled accuracy
-        const pSADistScale2 = Math.pow(Math.max(distToGoal, 8.0) / 12.0, 2.0);
-        const pSA2 = (1 - PExt.shotAccuracy * (me.cardMods?.shotAccuracy ?? 1.0)) * 2.5 * pSADistScale2;
-        const t = v(gc.x, gc.y + rng(-pSA2, pSA2));
-        kick(st, idx, PExt.shotSpeed, true, t);
-        st.ball.phaseBBlockedPassStreak = 0;
-        if (me.team === -1) st.stats.phaseBShots.blue++;
-        else st.stats.phaseBShots.red++;
-        chosenAction = "shot";
-        return;
-      }
-    }
-  }
-  
-  // ★ v9.5.0: PRESSURE-AWARE PASS/CARRY ARCHITECTURE
-  // When enemy is in front, prioritize passing to teammates
-  
-  // Pre-compute closest enemy info
-  let closestEnemyDist = Infinity;
-  let closestEnemyToMePos = v(0, 0);
-  for (const p of st.pl) {
-    if (p.team === me.team) continue;
-    const d = vdist(me.pos, p.pos);
-    if (d < closestEnemyDist) { closestEnemyDist = d; closestEnemyToMePos = p.pos; }
-  }
-  
-  // Check if enemy is blocking forward path
-  const fwdDirMe = v(-me.team, 0);
-  const toNearestEnemy = closestEnemyDist < 20 ? vnorm(vsub(closestEnemyToMePos, me.pos)) : v(0, 0);
-  const enemyBlockingForward = closestEnemyDist < PExt.pressurePassThreshold && vdot(toNearestEnemy, fwdDirMe) > 0.2;
-  
-  // Check pass viability
-  const tgt = bestPass(st, idx);
-  const hasPass = tgt !== null;
-  
-  // Check carry viability
-  let canCarry = false;
-  let carryDir = v(0, 0);
-  if (distToGoal > 3.0 && !me.isGK) {
-    const toGoalDir = vnorm(vsub(gc, me.pos));
-    carryDir = toGoalDir;
-    const coneAngle = isPhaseA ? 120 : 90;
-    const searchDist = 15.0;
-    const minConeDist = isPhaseA ? 4.0 : 3.0;
-    
-    let closestInCone = Infinity;
-    for (const p of st.pl) {
-      if (p.team === me.team) continue;
-      const toOpp = vsub(p.pos, me.pos);
-      const dist = vlen(toOpp);
-      if (dist > searchDist) continue;
-      const angle = vang(toGoalDir, toOpp);
-      if (angle < coneAngle / 2) {
-        if (dist < closestInCone) closestInCone = dist;
-      }
-    }
-    canCarry = closestInCone >= minConeDist;
-  }
-  
-  // ★ v9.5.0: DECISION FLOW - enemy in front → pass first; open space → carry first
-  // ★ v9.15.0: Proactive long pass to wide player making a forward run
-  // Before normal pass decision, check if a wide player is ahead in space and wants ball
-  if (!me.isGK && me.role !== "FWD") {
-    let bestWideTarget: number | null = null;
-    let bestWideScore = 0;
-    for (let i = 0; i < st.pl.length; i++) {
-      const tm = st.pl[i];
-      if (tm.team !== me.team || i === idx) continue;
-      if (!tm.wantsBall) continue;
-      const isWide = Math.abs(tm.home.y) > 15.0 || tm.role === "FWD";
-      if (!isWide) continue;
-      const dist = vdist(me.pos, tm.pos);
-      if (dist < 10.0 || dist > PExt.longPassMaxDist) continue;
-      const gp = (tm.pos.x - me.pos.x) * -me.team;
-      if (gp < 2.0) continue; // Must be ahead
-      const op = openness(st, tm);
-      if (op < 2.0) continue; // Must have some space
-      const score = gp * 1.5 + op * 2.0 + (tm.wantsBall ? 8.0 : 0);
-      if (score > bestWideScore) {
-        bestWideScore = score;
-        bestWideTarget = i;
-      }
-    }
-    if (bestWideTarget !== null && bestWideScore > 10.0 && Math.random() < 0.45) {
-      doLongPassTo(st, idx, bestWideTarget);
-      chosenAction = "longPass-wideRun";
-      return;
-    }
-  }
-  
-  if (enemyBlockingForward && hasPass) {
-    // Enemy blocking forward: ALWAYS pass if possible (no carry attempt)
-    doPassTo(st, idx, tgt!);
-    chosenAction = "pass-pressure";
-    return;
-  }
-  
-  // ★ v9.21.0: Space-aware carry decision - much more aggressive when path is clear
-  const spaceAheadOfMe = spaceAhead(st, me);
-  let carryPref: number;
-  if (me.role === "FWD") {
-    // ★ v11.31.0: In penalty area, heavily prefer shooting over carrying
-    const distToGoalForCarry = vdist(me.pos, gc);
-    const inPenAreaForCarry = distToGoalForCarry <= 16.5;
-    if (inPenAreaForCarry) {
-      // Inside penalty area: shoot first, carry only if no shot angle
-      carryPref = spaceAheadOfMe > 8.0 ? 0.20 : 0.08;
-    } else {
-      // FWD: strongly prefer carry when space is available
-      carryPref = spaceAheadOfMe > 10.0 ? 0.85 : spaceAheadOfMe > 7.0 ? 0.65 : spaceAheadOfMe > 4.0 ? 0.40 : 0.12;
-    }
-  } else if (me.role === "MID" && Math.abs(me.home.y) > 15.0) {
-    // Wide MF (LM/RM): aggressive carry on the wing when space exists
-    carryPref = spaceAheadOfMe > 10.0 ? 0.75 : spaceAheadOfMe > 7.0 ? 0.55 : spaceAheadOfMe > 4.0 ? 0.30 : 0.08;
-  } else if (me.role === "MID") {
-    carryPref = spaceAheadOfMe > 8.0 ? 0.35 : spaceAheadOfMe > 5.0 ? 0.15 : 0.08;
-  } else {
-    // DEF: carry when lots of space (e.g., SB overlap)
-    carryPref = spaceAheadOfMe > 10.0 ? 0.25 : spaceAheadOfMe > 7.0 ? 0.10 : 0.03;
-  }
-  // Under pressure: reduce carry; very open: boost carry
-  const pressureMod = closestEnemyDist < 5.0 ? -0.15 : closestEnemyDist > 10.0 ? 0.10 : 0;
-  const carryChance = Math.max(0.02, Math.min(0.90, carryPref + pressureMod));
-  
-  if (canCarry && hasPass) {
-    // ★ v9.13.0: If best pass is backward and I have space ahead, prefer carry
-    const bestPassGp = tgt !== null ? (st.pl[tgt].pos.x - me.pos.x) * -me.team : 0;
-    const passIsBackward = bestPassGp < -2.0;
-    const shouldCarry = passIsBackward && spaceAheadOfMe > 5.0 ? 0.70 : carryChance;
-    
-    if (Math.random() < shouldCarry) {
-      me.act = "carry";
-      me.tgt = pitchClamp(vadd(me.pos, vscl(carryDir, 12.0)));
-      me.face = carryDir;
-      chosenAction = "carry";
-      return;
-    }
-  } else if (canCarry && !hasPass) {
-    // ★ v9.10.0: MF secondary movement - when no short pass, try alternatives before carrying
-    if (me.role === "MID") {
-      // 2nd option: Long pass to FWD to relieve pressure
-      const lp = bestLongPass(st, idx);
-      if (lp !== null) {
-        doLongPassTo(st, idx, lp);
-        chosenAction = "longPass-relief";
-        return;
-      }
-      // 3rd option: Backpass to DEF/GK and advance (pass & move)
-      const backTgt = findBackpassTarget(st, idx);
-      if (backTgt !== null) {
-        doPassTo(st, idx, backTgt);
-        chosenAction = "backpass-advance";
-        return;
-      }
-    }
-    me.act = "carry";
-    me.tgt = pitchClamp(vadd(me.pos, vscl(carryDir, 12.0)));
-    me.face = carryDir;
-    chosenAction = "carry";
-    return;
-  }
-  
-  // ★ v9.13.0: Before normal pass, check if a wide attacker is in forward space wanting the ball
-  // If so, try long pass to them even if a short pass is available (progressive play)
-  if (hasPass && tgt !== null) {
-    const shortTm = st.pl[tgt];
-    const shortGp = (shortTm.pos.x - me.pos.x) * -me.team;
-    // If the short pass is backward or lateral, check if there's a better long option
-    if (shortGp < 3.0 && !isPhaseB) {
-      const lpTgt = bestLongPass(st, idx);
-      if (lpTgt !== null) {
-        const lpTm = st.pl[lpTgt];
-        const lpGp = (lpTm.pos.x - me.pos.x) * -me.team;
-        // Long pass to forward player who wants ball = better than safe short pass
-        if (lpGp > 8.0 && lpTm.wantsBall && openness(st, lpTm) > 0.3) {
-          doLongPassTo(st, idx, lpTgt);
-          chosenAction = "longPass-vision";
-          return;
-        }
-      }
-    }
-  }
-  
-  // Execute pass if available
-  if (hasPass && tgt !== null) {
-    if (isPhaseB) {
-      const tm = st.pl[tgt];
-      const isBlocked = laneBlocked(st, me.pos, tm.pos, me.team);
-      if (isBlocked) {
-        st.ball.phaseBBlockedPassStreak++;
-        if (me.team === -1) st.stats.phaseBBlockedPassCount.blue++;
-        else st.stats.phaseBBlockedPassCount.red++;
-      } else {
-        st.ball.phaseBBlockedPassStreak = 0;
-      }
-    } else {
-      st.ball.phaseBBlockedPassStreak = 0;
-    }
-    doPassTo(st, idx, tgt);
-    chosenAction = "pass";
-    return;
-  }
-  
-  // Try long pass
-  const ltgt = bestLongPass(st, idx);
-  if (ltgt !== null) {
-    st.ball.phaseBBlockedPassStreak = 0;
-    doLongPassTo(st, idx, ltgt);
-    chosenAction = "longPass";
-    return;
-  }
-  
-  // v10.0.0: Phase A shot - allow shots when close enough (widened angles)
-  if (distToGoal < PExt.shotRange) {
-    const toGoal = vsub(gc, me.pos);
-    const angle = Math.abs(Math.atan2(toGoal.y, toGoal.x * -me.team) * (180 / Math.PI));
-    let allowedAngle = 45;
-    if (distToGoal <= 8.0) allowedAngle = 75;
-    else if (distToGoal <= 18.0) allowedAngle = 60;
-    else if (distToGoal <= 28.0) allowedAngle = 45;
-    else allowedAngle = 35;
-    if (angle < allowedAngle) {
-      // ★ v11.33.0: Distance-scaled accuracy
-      const pSADistScale3 = Math.pow(Math.max(distToGoal, 8.0) / 12.0, 2.0);
-      const pSA3 = (1 - PExt.shotAccuracy * (me.cardMods?.shotAccuracy ?? 1.0)) * 2.5 * pSADistScale3;
-      const t = v(gc.x, gc.y + rng(-pSA3, pSA3));
-      kick(st, idx, PExt.shotSpeed, true, t);
-      st.ball.phaseBBlockedPassStreak = 0;
-      return;
-    }
-  }
-  
-  // Cross if near sideline
-  if (Math.abs(me.pos.y) > 4.5 && me.team * me.pos.x < -2.0) {
-    doCross(st, idx);
-    return;
-  }
-  
-  // Fallback: dribble
-  chosenAction = "dribble";
-  doDribble(st, idx);
-  
-  // ★ v8.7.1: Log decision result
-  if (shouldLog) {
-    const ax = me.pos.x * (-me.team);
-    const w = PExt.pitchHalfW;
-    const phase = ax < (w * 0.4) ? "A" : "B";
-    // Debug log removed
-  }
+  me.act="carry";me.tgt=pitchClamp(vadd(me.pos,vscl(dir,free?9:5)));
 }
 
-export function decideNoBall(st: State, idx: number) {
-  const me = st.pl[idx];
-  const gc = v(-me.team * PExt.pitchHalfW, 0);
-  
-  const b = st.ball;
-  const ballOwner = b.owner !== null ? st.pl[b.owner] : null;
-  const myTeamHasBall = ballOwner && ballOwner.team === me.team;
-  
-  // ★ v9.3.0: Stack dispersion - return to home positions when clustered
-  if (me.isGK) return; // positionKeeper owns all off-ball movement.
-  if (st.stackDetection.isStacked && !me.isGK) {
-    const distToBall = vlen(vsub(b.pos, me.pos));
-    if (distToBall < 4.0) {
-      // Player is in clustered area - return toward home position instead of random direction
-      me.tgt = pitchClamp(vlerp(me.pos, me.home, 0.6));
-      me.face = vnorm(vsub(me.home, me.pos));
-      return;
-    }
-  }
-  
-  // ★ v9.3.0: Counter-press - only closest 2 players press, others recover shape
-  if (st.turnoverT > 0 && me.team === st.turnoverTeam && !me.isGK) {
-    const distToBall = vlen(vsub(b.pos, me.pos));
-    // Determine if I'm one of the 2 closest to ball
-    const myTeamOutfield = st.pl.filter(p => p.team === me.team && !p.isGK);
-    const sorted = myTeamOutfield.map(p => ({ idx: p.idx, d: vdist(p.pos, b.pos) })).sort((a, b) => a.d - b.d);
-    const myPressRank = sorted.findIndex(s => s.idx === me.idx);
-    
-    if (myPressRank < 2 && distToBall > 0.8) {
-      // Closest 2: press the ball
-      me.tgt = pitchClamp(b.pos);
-      me.face = vnorm(vsub(b.pos, me.pos));
-      return;
-    } else {
-      // Others: recover toward home position (maintain formation)
-      me.tgt = pitchClamp(vlerp(me.pos, me.home, 0.4));
-      return;
-    }
-  }
-  
-  // ★ v9.9.0: Pass-and-move execution - player who just passed runs forward
-  if (me.passAndMoveTimer > 0 && myTeamHasBall) {
-    me.passAndMoveTimer -= st.aiDecisionDt;  // ★ v11.19.0: Use actual dt (was P.decisionInterval fixed 0.25s)
-    me.tgt = pitchClamp(me.passAndMoveTarget);
-    me.act = "move";
-    me.face = vnorm(vsub(me.passAndMoveTarget, me.pos));
-    // Mark as wanting ball (for bestPass bonus)
-    me.wantsBall = true;
-    return;
-  } else {
-    me.passAndMoveTimer = 0;
-    me.wantsBall = false;
-  }
-  
-  // ★ v9.8.0: Intended receiver moves toward incoming ball
-  // In real soccer, the receiver always moves toward the pass to receive it
-  if (b.free && !b.shot && b.kickActive && b.intendedReceiverIdx === idx && b.kickTeam === me.team) {
-    // The physics step computes this target more frequently than tactical decisions.
-    me.act = "move";
+// Maintain triangles while a pass travels. A receiver's interception target
+// takes precedence over the tactical target in the movement step.
+export function decideNoBall(st:State,idx:number){
+  const p=st.pl[idx],b=st.ball,f=-p.team;
+  if(p.isGK)return;
+  const owner=b.owner===null?undefined:st.pl[b.owner];
+  const flight=b.free&&b.kickActive&&!b.shot&&b.intendedReceiverIdx!=null;
+  const anchor=owner??(flight?st.pl[b.intendedReceiverIdx!]:undefined);
+  p.act="move";p.wantsBall=false;
+  if(anchor===p)return;
+  const same=anchor?.team===p.team;
+  if(!same)p.passAndMoveTimer=0;
+  if(!anchor){
+    if(vdist(p.pos,b.pos)<7 && nearest(st,b.pos,p.team)===idx)p.tgt={...b.pos};
+    else p.tgt=vlerp(p.pos,p.home,.12);
     return;
   }
-
-  if (myTeamHasBall) {
-    // ★ v8.3: GK+1 buildup, dynamic stagger (3-1/3-2), Rest Defence
-    const carrier = ballOwner;
-    const targetGoalX = -me.team * PExt.pitchHalfW;
-    const isOwnHalf = (carrier.pos.x * me.team) > 0;
-    let baseTgt = v(me.home.x, me.home.y);
-
-    if (me.role === "FWD") {
-      const attackDir = -me.team;
-      const push = st.possessionPush.team === me.team ? st.possessionPush.pushLevel : 0;
-      const isWideFwd = (me.posLabel === "LW" || me.posLabel === "RW") && Math.abs(me.home.y) > 10.0;
-      
-      // ★ v9.17.0: Detect opponent line positions (used by all FWDs)
-      const oppDefs = st.pl.filter(p => p.team !== me.team && p.role === "DEF");
-      const oppMids = st.pl.filter(p => p.team !== me.team && p.role === "MID");
-      let oppDefLineX = -me.team * PExt.pitchHalfW * 0.7; // Default: 70% of pitch toward their goal
-      let oppMidLineX = 0;
-      if (oppDefs.length > 0) {
-        oppDefLineX = oppDefs.reduce((s, p) => s + p.pos.x, 0) / oppDefs.length;
-      }
-      if (oppMids.length > 0) {
-        oppMidLineX = oppMids.reduce((s, p) => s + p.pos.x, 0) / oppMids.length;
-      }
-      // Pocket = between opponent MID and DEF lines
-      const pocketX = (oppMidLineX + oppDefLineX) / 2;
-      // Shoulder of DEF line = just behind the DEF line (stay onside)
-      // v11.31.0: Reduced safety margin from 2m to 1m to allow FWD to push deeper
-      const shoulderX = oppDefLineX + me.team * 1.0; // 1m behind DEF line (safe from offside)
-      
-      if (isWideFwd) {
-        // ★ v9.17.0: Wide FWD (LW/RW) - space-based movement, always aggressive
-        baseTgt = findBestSpaceForWide(st, me, carrier, push > 0.1);
-        me.wantsBall = true;
-      } else {
-        // ★ v9.17.0: Central FWD (ST, LST, RST) - position based on OPPONENT lines, not carrier
-        // Key principle: FWD should ALWAYS be near the opponent DEF line, regardless of where the ball is
-        // This creates the forward target that MF/DEF need to pass to
-        
-        // Check my personal pressure (am I being tightly marked?)
-        let myPressure = Infinity;
-        for (const opp of st.pl) {
-          if (opp.team === me.team) continue;
-          myPressure = Math.min(myPressure, vdist(me.pos, opp.pos));
-        }
-        const iAmMarked = myPressure < 3.0;
-        
-        // Find the other FWD on my team (for combination play)
-        const otherFwd = st.pl.find(p => p.team === me.team && p.role === "FWD" && p.idx !== me.idx && !p.isGK);
-        
-        // ★ v9.18.0: Determine lateral position - enforce channel discipline
-        let lateralY: number;
-        if (otherFwd) {
-          // Two strikers: MUST stay in their assigned channel
-          const myChannel = me.home.y < 0 ? -1 : 1; // -1 = left, +1 = right
-          // ★ v9.18.0: Wider spread to use pitch width
-          lateralY = myChannel * (10.0 + rng(0, 5.0)); // Spread 10-15m from center (was 8-12)
-          
-          // If marked, drift away from marker but STAY on assigned side
-          if (iAmMarked) {
-            const markerY = st.pl.reduce((closest, p) => {
-              if (p.team === me.team) return closest;
-              const d = vdist(me.pos, p.pos);
-              return d < closest.d ? { d, y: p.pos.y } : closest;
-            }, { d: Infinity, y: 0 }).y;
-            // Move away from marker but stay on correct side
-            lateralY = me.pos.y + (me.pos.y - markerY) * 0.4;
-            // Clamp to stay on assigned side
-            if (myChannel > 0) lateralY = clamp(lateralY, 2.0, PExt.pitchHalfH - 5);
-            else lateralY = clamp(lateralY, -PExt.pitchHalfH + 5, -2.0);
-          }
-        } else {
-          // Solo striker: stay central but drift toward ball side
-          lateralY = carrier.pos.y * 0.3 + rng(-3.0, 3.0);
-        }
-        
-        // ★ v9.17.0: Forward position target - ALWAYS near opponent DEF line
-        // The FWD's job is to stretch the defense by staying high
-        let targetX: number;
-        if (isOwnHalf && carrier.role === "DEF") {
-          // When ball is deep in own half with DEF: drop slightly to offer outlet
-          // But still stay in the opponent's half or near halfway
-          targetX = pocketX; // Stay in the pocket even when ball is deep
-          me.wantsBall = true;
-        } else {
-          // Normal: position between opponent MID and DEF lines (the pocket)
-          // Use the more advanced position: pocket or shoulder
-          const pocketAx = pocketX * attackDir;
-          const shoulderAx = shoulderX * attackDir;
-          // Prefer shoulder (closer to DEF line) when push is high
-          // v11.31.0: Increased base blend (0.4) so FWD always pushes toward DEF line
-          const blendToShoulder = Math.min(1.0, 0.4 + push * 1.5); // At push=0.4, fully at shoulder
-          targetX = pocketX + (shoulderX - pocketX) * blendToShoulder;
-          me.wantsBall = true;
-        }
-        
-        // ★ v9.17.0: NO home anchor for FWD during attack!
-        // FWD position is purely based on opponent lines
-        // v11.31.0: Reduced clamp from pitchHalfW-5 to pitchHalfW-3 to allow entry into penalty area
-        baseTgt = v(
-          clamp(targetX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 3),
-          clamp(lateralY, -PExt.pitchHalfH + 5, PExt.pitchHalfH - 5)
-        );
-        
-        // Offside safety: if target would be offside, pull back to shoulder
-        if (isOffside(st, { ...me, pos: baseTgt } as Player, carrier.pos)) {
-          baseTgt = v(
-            clamp(shoulderX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            baseTgt.y
-          );
-        }
-      }
+  const ball=anchor.pos,x=f*ball.x,y=ball.y;
+  const wide=Math.abs(p.home.y)>16,side=Math.sign(p.home.y)||1;
+  const flank=y*side>0,home=f*p.home.x;
+  if(same){
+    const limit=Math.max(x,defenceLine(st,p.team)-1.2);
+    if(p.passAndMoveTimer>0 && vdist(p.pos,p.passAndMoveTarget)>1){
+      p.tgt=v(f*Math.min(f*p.passAndMoveTarget.x,limit),p.passAndMoveTarget.y);
+      p.wantsBall=true;return;
     }
-    // ③ MID positioning - ★ v9.17.0: Aggressive forward movement, space-based for wide players
-    else if (me.role === "MID") {
-      const attackDir = -me.team;
-      const push = st.possessionPush.team === me.team ? st.possessionPush.pushLevel : 0;
-      
-      // Carrier pressure check
-      let carrierPressureMid = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        carrierPressureMid = Math.min(carrierPressureMid, vdist(carrier.pos, opp.pos));
+    let tx=home,ty=p.home.y;
+    if(p.role==="DEF"){
+      tx=clamp(x-19,-43,5)+(wide?6:0);
+      ty=p.home.y*.86+y*.18;
+      if(wide&&flank&&Math.abs(y)>14&&x>2&&anchor.role!=="DEF"){
+        tx=x+(p.cardNameEn==="Cafu"?9:6);ty=side*30;
       }
-      const carrierPressedMid = carrierPressureMid < 6.0;
-      
-      const isWide = Math.abs(me.home.y) > 15.0; // LM/RM/LAM/RAM
-      const isSemiWide = Math.abs(me.home.y) > 3.0 && !isWide; // CM with offset
-      const isCAM = me.posLabel === "CAM"; // Central attacking midfielder
-      const isClosestCM = !isWide && !isSemiWide && !isCAM && nearestEx(st, carrier.pos, me.team, carrier.idx) === me.idx;
-      
-      if (isWide) {
-        // ★ v9.17.0: Wide MF - ALWAYS use space-based movement, no stable possession requirement
-        // Wide players should constantly seek forward space
-        if (carrierPressedMid && isOwnHalf) {
-          // Own half under pressure: drop to offer outlet
-          baseTgt = v(
-            clamp(carrier.pos.x + me.team * 1.0, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            me.home.y * 0.8
-          );
-          me.wantsBall = true;
-        } else {
-          // ★ v9.17.0: Always use forward run mode when push > 0.1 (very low threshold)
-          const useForwardRun = push > 0.1 && !isOwnHalf;
-          baseTgt = findBestSpaceForWide(st, me, carrier, useForwardRun);
-          me.wantsBall = true;
-          // Sprint burst for forward runs
-          if (useForwardRun && me.burstT <= 0 && me.burstCD <= 0 && me.staminaShort > 0.3) {
-            me.burstT = 1.5;
-            me.burstCD = 3.0 * (me.cardMods?.burstCooldown ?? 1.0);
-          }
-        }
-      } else if (isCAM) {
-        // ★ v9.17.0: CAM (4-2-3-1) - position between opponent lines, similar to FWD
-        const oppMids = st.pl.filter(p => p.team !== me.team && p.role === "MID");
-        const oppDefs = st.pl.filter(p => p.team !== me.team && p.role === "DEF");
-        let oppMidLineX = 0;
-        let oppDefLineX = -me.team * PExt.pitchHalfW * 0.7;
-        if (oppMids.length > 0) oppMidLineX = oppMids.reduce((s, p) => s + p.pos.x, 0) / oppMids.length;
-        if (oppDefs.length > 0) oppDefLineX = oppDefs.reduce((s, p) => s + p.pos.x, 0) / oppDefs.length;
-        const pocketX = (oppMidLineX + oppDefLineX) / 2;
-        
-        // CAM positions in the pocket, drifting toward ball side
-        const camY = carrier.pos.y * 0.4 + rng(-2.0, 2.0);
-        baseTgt = v(
-          clamp(pocketX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-          clamp(camY, -PExt.pitchHalfH + 5, PExt.pitchHalfH - 5)
-        );
-        me.wantsBall = true;
-      } else if (isSemiWide) {
-        // ★ v9.20.0: Semi-wide MF - stay in midfield zone, distribute to FWD
-        if (carrierPressedMid && isOwnHalf) {
-          baseTgt = v(
-            clamp(carrier.pos.x + me.team * 1.0, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            me.home.y * 0.8
-          );
-          me.wantsBall = true;
-        } else {
-          // ★ v9.20.0: Semi-wide MF - push forward to bridge DEF and FWD
-          const oppMids = st.pl.filter(p => p.team !== me.team && p.role === "MID");
-          let oppMidLineX = carrier.pos.x - me.team * 15.0;
-          if (oppMids.length > 0) oppMidLineX = oppMids.reduce((s, p) => s + p.pos.x, 0) / oppMids.length;
-          const targetX = (carrier.pos.x + oppMidLineX) / 2 - me.team * (3.0 + push * 5.0);
-          const rawTgt = v(
-            clamp(targetX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            me.home.y
-          );
-          baseTgt = vlerp(me.home, rawTgt, 0.80 + push * 0.15);
-          me.wantsBall = true;
-        }
-      } else if (isOwnHalf && isClosestCM) {
-        // Buildup: CM closest to ball drops to CB line
-        baseTgt = v(carrier.pos.x + me.team * 2.0, carrier.pos.y > 0 ? 2.0 : -2.0);
-        me.wantsBall = true;
-      } else {
-        // ★ v9.20.0: CM - stay in midfield zone, be the distribution hub
-        // Key: CM should NOT push into FWD territory. Instead, use midfield space
-        // and be available to receive and distribute to FWD/wide players
-        if (carrierPressedMid) {
-          const cmX = carrier.pos.x - me.team * 5.0;
-          baseTgt = v(clamp(cmX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5), me.home.y * 0.8);
-          me.wantsBall = true;
-        } else {
-          // ★ v9.20.0: CM pushes forward to bridge DEF and FWD lines
-          const oppMids = st.pl.filter(p => p.team !== me.team && p.role === "MID");
-          let oppMidLineX = carrier.pos.x - me.team * 25.0;
-          if (oppMids.length > 0) oppMidLineX = oppMids.reduce((s, p) => s + p.pos.x, 0) / oppMids.length;
-          const pushExtra = push * 10.0;
-          const cmX = carrier.pos.x - me.team * (15.0 + pushExtra);
-          const rawTgt = v(clamp(cmX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5), me.home.y);
-          baseTgt = vlerp(me.home, rawTgt, 0.85 + push * 0.12);
-          me.wantsBall = true;
-        }
-      }
+    }else if(p.role==="MID"){
+      tx=x+(wide?6:flank?-7:2);
+      ty=wide?side*25:side*7+y*.34;
+      if(wide&&flank&&Math.abs(y)>17){tx=x-7;ty=y*.52}
+      if(wide&&!flank&&x>27){tx=40;ty=side*10}
+      if(!wide&&x>28){tx=flank?30:34;ty=side*8}
+    }else{
+      const behind=/Haaland|Henry|Ronaldo/.test(p.cardNameEn??"");
+      tx=Math.max(x+10,home+x*.45)+(behind?4:0);
+      ty=side*9+y*.27;
+      if(x>25 && Math.abs(y)>13){
+        tx=flank?45:42;ty=flank?side*4:side*6;
+      }else if(!behind&&flank&&x<25){tx=x+8;ty=side*6+y*.28}
     }
-    // ⑤ DEF positioning - ★ v9.17.0: More aggressive push with possession
-    else if (me.role === "DEF") {
-      const push = st.possessionPush.team === me.team ? st.possessionPush.pushLevel : 0;
-      let carrierPressureDef = Infinity;
-      for (const opp of st.pl) {
-        if (opp.team === me.team) continue;
-        carrierPressureDef = Math.min(carrierPressureDef, vdist(carrier.pos, opp.pos));
-      }
-      const carrierPressedDef = carrierPressureDef < 6.0;
-      
-      if (Math.abs(me.home.y) > 3.0) {
-        // SB (Side Back) - ★ v9.20.0: Overlap into space vacated by wide MF/FWD
-        const mySide = Math.sign(me.home.y); // -1 = left, +1 = right
-        const isBallSide = (carrier.pos.y * me.home.y) > 0;
-        
-        // ★ v9.20.0: Find the same-side wide player (LM/RM or LW/RW)
-        const sameSideWide = st.pl.find(p => 
-          p.team === me.team && !p.isGK && p.idx !== me.idx &&
-          (p.role === "MID" || p.role === "FWD") &&
-          Math.abs(p.home.y) > 15.0 && Math.sign(p.home.y) === mySide
-        );
-        
-        // Check if the wide player has pushed forward (committed run or advanced position)
-        const widePlayerAdvanced = sameSideWide && 
-          (sameSideWide.pos.x * -me.team) > (me.pos.x * -me.team) + 5.0; // Wide player is 5m+ ahead
-        
-        if (isBallSide && widePlayerAdvanced && sameSideWide && push > 0.2) {
-          // ★ v9.20.0: SB OVERLAP - fill the space behind the advanced wide player
-          // Position between carrier and the wide player's vacated space
-          const overlapX = sameSideWide.pos.x + me.team * 5.0; // 5m behind the wide player
-          const overlapY = me.home.y * 1.0; // Stay on the sideline
-          const rawTgt = v(
-            clamp(overlapX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            overlapY
-          );
-          // Strong forward push when overlapping
-          const homeRatio = 0.80 + push * 0.15;
-          baseTgt = vlerp(me.home, rawTgt, homeRatio);
-          me.wantsBall = true;
-        } else if (isBallSide) {
-          // ★ Normal ball-side SB: push forward with possession
-          const pushExtra = push * 8.0;
-          const sbX = carrier.pos.x - me.team * (5.0 + pushExtra);
-          const rawTgt = v(
-            clamp(sbX, -PExt.pitchHalfW + 5, PExt.pitchHalfW - 5),
-            me.home.y * 1.05
-          );
-          const homeRatio = isOwnHalf ? 0.55 + push * 0.20 : 0.75 + push * 0.15;
-          baseTgt = vlerp(me.home, rawTgt, homeRatio);
-          me.wantsBall = true;
-        } else {
-          // Far-side SB: tuck inside and push up with possession
-          const pushExtra = push * 4.0;
-          const rawTgt = v(
-            carrier.pos.x + me.team * (2.0 - pushExtra),
-            Math.sign(me.home.y) * Math.abs(me.home.y) * 0.4
-          );
-          baseTgt = vlerp(me.home, rawTgt, 0.45 + push * 0.20);
-        }
-      } else {
-        // CB - ★ v9.17.0: Push up more with sustained possession
-        const carrierIsCB = carrier.role === "DEF" && Math.abs(carrier.home.y) <= 3.0;
-        if (carrierPressedDef && carrierIsCB && carrier.idx !== me.idx) {
-          const spreadY = carrier.pos.y > 0 ? -6.0 : 6.0;
-          baseTgt = v(carrier.pos.x + me.team * 2.0, spreadY);
-          me.wantsBall = true;
-        } else {
-          // ★ v9.17.0: CB pushes up aggressively with possession - up to halfway line
-          const pushExtra = push * 8.0; // Very aggressive
-          const rawTgt = v(carrier.pos.x + me.team * (2.0 - pushExtra), me.home.y * 0.3);
-          baseTgt = vlerp(me.home, rawTgt, 0.60 + push * 0.20); // Much weaker home anchor
-        }
-      }
+    let goal=v(f*clamp(tx,-44,Math.min(48,limit)),clamp(ty,-31,31));
+    // Move out of a teammate's shadow without swapping flanks.
+    for(const q of st.pl){
+      if(q===p||q.team!==p.team||!participates(st,q))continue;
+      const min=q===anchor?7:4,delta=vsub(goal,q.pos),d=vlen(delta);
+      if(d<min)goal=vadd(goal,vscl(d>.1?vnorm(delta):v(0,side),min-d));
     }
-
-    // --- Dynamic pass lane creation (Hide & Show) ---
-    const carrierFacingBack = (carrier.face.x * me.team) > 0;
-    if (!carrierFacingBack && !me.isGK && (me.pos.x * -me.team) > (carrier.pos.x * -me.team)) {
-      const dirToMe = vnorm(vsub(baseTgt, carrier.pos));
-      let isShadowed = false;
-      const enemies = st.pl.filter(e => e.team !== me.team);
-      
-      for (const e of enemies) {
-        const toEnemy = vsub(e.pos, carrier.pos);
-        const dot = toEnemy.x * dirToMe.x + toEnemy.y * dirToMe.y;
-        if (dot > 0 && dot < vlen(vsub(baseTgt, carrier.pos))) {
-          const proj = vadd(carrier.pos, vscl(dirToMe, dot));
-          if (vdist(e.pos, proj) < 1.5) {
-            isShadowed = true;
-            break;
-          }
-        }
-      }
-      if (isShadowed) {
-        const perpDir = v(-dirToMe.y, dirToMe.x);
-        const shiftAmount = me.pos.y > 0 ? -2.0 : 2.0;
-        baseTgt = vadd(baseTgt, vscl(perpDir, shiftAmount));
-      }
-    }
-
-    // --- Phase 5.5: Off-the-Ball Movement (★ v9.20.0: Committed runs + space-finding) ---
-    // Key principles:
-    //   1. FWD and wide attackers commit to forward runs (locked target until reached)
-    //   2. Space-finding: maximize distance from BOTH teammates AND opponents
-    //   3. CM stays in midfield zone, doesn't push into FWD territory
-    //   4. Once a run is committed, player doesn't re-evaluate until target reached or expired
-    if (!me.isGK && (me.role === "MID" || me.role === "FWD")) {
-      me.burstCD = Math.max(0, (me.burstCD ?? 0) - st.aiDecisionDt);  // ★ v11.19.0: Use actual dt
-      
-      // ★ v9.20.0: Committed run system - if we have an active committed run, follow it
-      if (me.committedRunTarget && me.committedRunTimer > 0) {
-        me.committedRunTimer -= st.aiDecisionDt;  // ★ v11.19.0: Use actual dt
-        const distToTarget = vdist(me.pos, me.committedRunTarget);
-        
-        // Check if run should be cancelled:
-        // 1. Reached target (within 2m)
-        // 2. Timer expired
-        // 3. Would be offside at target (dynamic check)
-        const carrier = ballOwner!;
-        const wouldBeOffside = isOffside(st, { ...me, pos: me.committedRunTarget } as Player, carrier.pos);
-        
-        if (distToTarget < 2.0 || me.committedRunTimer <= 0 || wouldBeOffside) {
-          me.committedRunTarget = null;
-          me.committedRunTimer = 0;
-        } else {
-          // Continue committed run - LOCK the target
-          baseTgt = me.committedRunTarget;
-          me.wantsBall = true;
-          // Sprint toward target
-          if (me.burstT <= 0 && me.staminaShort > 0.3 && distToTarget > 5.0) {
-            me.burstT = 1.0;
-          }
-        }
-      }
-      
-      // ★ v9.20.0: If no committed run active, evaluate new runs
-      if (!me.committedRunTarget) {
-        const carrier = ballOwner!;
-        const attackDir = -me.team;
-        const dToCarrier = vdist(me.pos, carrier.pos);
-        const iAmAhead = (me.pos.x - carrier.pos.x) * attackDir > 1.0;
-        const iAmBehind = !iAmAhead;
-        const isWidePlayer = Math.abs(me.home.y) > 15.0;
-        const isFwd = me.role === "FWD";
-        
-        // ★ v9.20.0: Enhanced space-finding - score positions by distance from BOTH teams
-        const findBestSpace = (searchDist: number, lateralCenter: number, lateralRange: number, mustBeAhead: boolean): V | null => {
-          let bestTarget: V | null = null;
-          let bestScore = -Infinity;
-          
-          for (let attempt = 0; attempt < 8; attempt++) {
-            const runX = mustBeAhead 
-              ? carrier.pos.x - attackDir * (searchDist + rng(0, 5.0))
-              : me.pos.x - attackDir * (rng(-2.0, searchDist));
-            const runY = lateralCenter + rng(-lateralRange, lateralRange);
-            const candidate = pitchClamp(v(runX, runY));
-            
-            // Check offside
-            if (isOffside(st, { ...me, pos: candidate } as Player, carrier.pos)) continue;
-            
-            // ★ v9.20.0: Score by distance from ALL players (both teams)
-            let minOppDist = Infinity;
-            let minTeamDist = Infinity;
-            for (const p of st.pl) {
-              if (p.idx === me.idx || p.isGK) continue;
-              const d = vdist(candidate, p.pos);
-              if (p.team !== me.team) {
-                if (d < minOppDist) minOppDist = d;
-              } else {
-                if (d < minTeamDist) minTeamDist = d;
-              }
-            }
-            if (minOppDist < 2.5) continue; // Too close to opponent
-            
-            // Check pass lane
-            const blocked = laneBlocked(st, carrier.pos, candidate, me.team);
-            
-            // Score this candidate
-            let score = 0;
-            score += Math.min(minOppDist, 10.0) * 2.5; // Space from opponents (capped at 10m)
-            score += Math.min(minTeamDist, 10.0) * 1.5; // Space from teammates (avoid clustering)
-            if (mustBeAhead) {
-              score += ((candidate.x - carrier.pos.x) * attackDir) * 1.0; // Forward progress
-            }
-            if (!blocked) score += 6.0; // Open pass lane
-            if (candidate.y * me.home.y > 0) score += 2.0; // Correct side
-            // ★ v11.31.0: FWD penalty area bonus - strongly prefer runs into penalty area
-            if (isFwd) {
-              const distCandToGoal = vdist(candidate, gc);
-              if (distCandToGoal <= 16.5) score += 12.0; // Strong bonus for penalty area
-              else if (distCandToGoal <= 22.0) score += 5.0; // Moderate bonus for near-pen area
-            }
-            
-            if (score > bestScore) {
-              bestScore = score;
-              bestTarget = candidate;
-            }
-          }
-          return bestTarget;
-        };
-        
-        // ★ v9.20.0: FWD ALWAYS attempts runs (no cooldown), wide players have short cooldown
-        const shouldRunFwd = isFwd && dToCarrier >= 2.0;
-        const shouldRunWide = isWidePlayer && me.burstCD <= 0 && dToCarrier >= 3.0 && dToCarrier <= 30.0;
-        const shouldRunCM = !isFwd && !isWidePlayer && me.burstCD <= 0 && dToCarrier >= 3.0 && dToCarrier <= 25.0;
-        
-        if (shouldRunFwd) {
-          // ★ FWD: ALWAYS try to find and commit to forward runs
-          // v11.31.0: Increased runDist to reach penalty area; penalty area bonus in findBestSpace
-          const distFwdToGoal = vdist(me.pos, gc);
-          const runDist = iAmBehind ? 18.0 : distFwdToGoal > 20.0 ? 16.0 : 12.0;
-          const target = findBestSpace(runDist, me.home.y * 0.85, 5.0, true);
-          if (target) {
-            // ★ v9.20.0: Only commit if target is ahead of current baseTgt
-            const targetForward = (target.x - baseTgt.x) * attackDir;
-            if (targetForward > -2.0) { // Allow slight backward if space is much better
-              me.committedRunTarget = target;
-              me.committedRunTimer = 2.5 + rng(0, 1.0);  // v11.31.0: Longer run timer
-              baseTgt = target;
-              if (me.burstT <= 0 && me.staminaShort > 0.3) {
-                me.burstT = 2.0;  // v11.31.0: Longer sprint to reach pen area
-              }
-            }
-          } else if (iAmBehind) {
-            const levelTarget = pitchClamp(v(
-              carrier.pos.x - attackDir * 5.0,
-              me.home.y + rng(-2.0, 2.0)
-            ));
-            if (!isOffside(st, { ...me, pos: levelTarget } as Player, carrier.pos)) {
-              baseTgt = levelTarget;
-            }
-          }
-          // FWD ALWAYS wants ball regardless of run success
-          me.wantsBall = true;
-        } else if (shouldRunWide) {
-            // ★ Wide MID/SH: Committed overlap runs on the flank
-            const runDist = iAmBehind ? 12.0 : 8.0;
-            const target = findBestSpace(runDist, me.home.y * 0.9, 3.0, true);
-            if (target) {
-              me.committedRunTarget = target;
-              me.committedRunTimer = 2.5 + rng(0, 1.0);
-              baseTgt = target;
-              me.wantsBall = true;
-              me.burstCD = 0.3;
-              if (me.burstT <= 0 && me.staminaShort > 0.3) {
-                me.burstT = 1.5;
-              }
-            } else {
-              // Even without ideal space, wide players STILL push forward
-              const forceRunTarget = pitchClamp(v(
-                me.pos.x - attackDir * 8.0,
-                me.home.y * 0.9
-              ));
-              if (!isOffside(st, { ...me, pos: forceRunTarget } as Player, carrier.pos)) {
-                me.committedRunTarget = forceRunTarget;
-                me.committedRunTimer = 2.0;
-                baseTgt = forceRunTarget;
-                me.wantsBall = true;
-                me.burstCD = 0.5;
-              }
-            }
-        } else if (shouldRunCM) {
-            // ★ v9.20.0: Central MID - DON'T push into FWD territory
-            // Instead, find space in the MIDFIELD zone and be available for distribution
-            if (iAmAhead) {
-              // Already ahead - shift laterally to find open pass lane
-              const blocked = laneBlocked(st, carrier.pos, me.pos, me.team);
-              if (blocked) {
-                const dir = vnorm(vsub(me.pos, carrier.pos));
-                const perp = v(-dir.y, dir.x);
-                const shift = 3.0;
-                const cand1 = pitchClamp(vadd(baseTgt, vscl(perp, shift)));
-                const cand2 = pitchClamp(vadd(baseTgt, vscl(perp, -shift)));
-                const ok1 = !laneBlocked(st, carrier.pos, cand1, me.team);
-                const ok2 = !laneBlocked(st, carrier.pos, cand2, me.team);
-                if (ok1 || ok2) {
-                  const scorePos = (tp: V) => {
-                    const gp = (tp.x - carrier.pos.x) * attackDir;
-                    let minD = Infinity;
-                    for (const opp of st.pl) if (opp.team !== me.team) minD = Math.min(minD, vdist(tp, opp.pos));
-                    return gp * 1.0 + Math.min(minD / 3.0, 1.0) * 3.0; // More weight on space
-                  };
-                  baseTgt = (ok1 && ok2) ? (scorePos(cand1) >= scorePos(cand2) ? cand1 : cand2) : (ok1 ? cand1 : cand2);
-                  me.burstCD = 0.5;
-                }
-              }
-            } else {
-              // ★ v9.20.0: CM behind carrier - find space in midfield, NOT a forward run
-              // Use findBestSpace but with moderate forward distance (midfield zone)
-              const target = findBestSpace(5.0, me.home.y, 3.0, false);
-              if (target) {
-                baseTgt = target;
-                me.wantsBall = true;
-                me.burstCD = 0.6;
-              }
-            }
-          }
-        }
-      }
-    // --- end Phase 5.5 ---
-
-    // ★ v9.20.0: Space-finding - maximize distance from BOTH teammates AND opponents
-    if (!me.isGK) {
-      const minTeammateDist = 5.0;
-      const minLateralDist = 3.5;
-      
-      // Repulsion from teammates (avoid clustering)
-      for (const p of st.pl) {
-        if (p.idx === me.idx || p.team !== me.team || p.isGK) continue;
-        const d = vdist(baseTgt, p.pos);
-        if (d < minTeammateDist && d > 0.1) {
-          const away = vnorm(vsub(baseTgt, p.pos));
-          const pushDist = (minTeammateDist - d) * 0.6;
-          baseTgt = vadd(baseTgt, vscl(away, pushDist));
-        }
-        // Lateral separation
-        const lateralDist = Math.abs(baseTgt.y - p.pos.y);
-        const longitudinalDist = Math.abs(baseTgt.x - p.pos.x);
-        if (lateralDist < minLateralDist && longitudinalDist < 8.0 && d > 0.1) {
-          const pushY = (me.home.y - baseTgt.y) * 0.12;
-          baseTgt = v(baseTgt.x, baseTgt.y + pushY);
-        }
-      }
-      
-      // ★ v9.20.0: Soft repulsion from nearby opponents (find space AWAY from opponents too)
-      // Only for attacking players when team has ball
-      if (myTeamHasBall && (me.role === "MID" || me.role === "FWD")) {
-        for (const opp of st.pl) {
-          if (opp.team === me.team || opp.isGK) continue;
-          const d = vdist(baseTgt, opp.pos);
-          if (d < 4.0 && d > 0.1) {
-            // Soft push away from opponent (find space)
-            const away = vnorm(vsub(baseTgt, opp.pos));
-            const pushDist = (4.0 - d) * 0.3; // Gentle push
-            baseTgt = vadd(baseTgt, vscl(away, pushDist));
-          }
-        }
-      }
-      
-      // Width enforcement - prevent drifting too far from assigned side
-      if (me.role !== "FWD" || Math.abs(me.home.y) > 10.0) {
-        const yDrift = Math.abs(baseTgt.y - me.home.y);
-        if (yDrift > 12.0) {
-          baseTgt = v(baseTgt.x, baseTgt.y + (me.home.y - baseTgt.y) * 0.2);
-        }
-      }
-    }
-
-    me.tgt = pitchClamp(baseTgt);
-    me.act = "move";
+    goal.x=f*Math.min(limit,f*goal.x);
+    p.tgt=pitchClamp(goal);
+    p.wantsBall=tx>x+2&&vdist(p.pos,ball)<26;
     return;
-  } else {
-    // ★ Fix: Prevent ball-swarming behavior
-    const ballPos = b.free ? b.pos : (ballOwner ? ballOwner.pos : b.pos);
-    const distToBall = vdist(me.pos, ballPos);
-    
-
-    if (b.free) {
-      if (distToBall < 12.0) {
-        const myTeamClosest = nearest(st, b.pos, me.team);
-        if (myTeamClosest === idx) {
-          me.act = "move";
-          me.tgt = ballPos;
-          return;
-        }
-      }
-      // ★ v9.20.0: FWD and MID during free ball
-      if (me.role === "FWD" || me.role === "MID") {
-        // ★ v9.20.0: If player has a committed run, CONTINUE it during free ball
-        if (me.committedRunTarget && me.committedRunTimer > 0) {
-          me.committedRunTimer -= st.aiDecisionDt;  // ★ v11.19.0: Use actual dt
-          const distToTarget = vdist(me.pos, me.committedRunTarget);
-          if (distToTarget < 2.0 || me.committedRunTimer <= 0) {
-            me.committedRunTarget = null;
-            me.committedRunTimer = 0;
-          } else {
-            me.act = "move";
-            me.tgt = me.committedRunTarget;
-            me.wantsBall = true;
-            if (me.burstT <= 0 && me.staminaShort > 0.3 && distToTarget > 5.0) {
-              me.burstT = 0.8;
-            }
-            return;
-          }
-        }
-        // No committed run - hold position with slight drift toward assigned side
-        me.act = "move";
-        const holdX = me.pos.x + (ballPos.x - me.pos.x) * 0.03;
-        const holdY = me.pos.y + (me.home.y - me.pos.y) * 0.05;
-        me.tgt = pitchClamp(v(holdX, holdY));
-        return;
-      }
-      // Others: Shift home position slightly toward ball
-      me.act = "move";
-      me.tgt = vlerp(me.home, ballPos, 0.15);
-      return;
-    }
-    
-    // ★ v9.3.0: Defensive AI with formation-preserving positioning
-    // Key principles:
-    //   1. Only closest 1-2 players actively press the carrier
-    //   2. Others maintain formation shape with slight ball-side shift
-    //   3. DEF line stays compact as a unit
-    //   4. MID covers zones, not just pass lanes
-    //   5. FWD presses high but stays in own zone
-    if (ballOwner && ballOwner.team !== me.team) {
-      const carrier = ballOwner;
-      const carrierVel = carrier.vel;
-      const carrierSpeed = vlen(carrierVel);
-      const carrierDir = carrierSpeed > 0.1 ? vnorm(carrierVel) : vnorm(vsub(v(-carrier.team * PExt.pitchHalfW, 0), carrier.pos));
-      const myGoal = v(me.team * PExt.pitchHalfW, 0);
-      
-      // Calculate ball separation from dribbler
-      const ballSep = vdist(b.pos, carrier.pos);
-      const isDribblerPushed = ballSep > 0.5;
-      
-      // ★ Determine if I am the closest or 2nd closest to ball on my team
-      const teamOutfield = st.pl.filter(p => p.team === me.team && !p.isGK);
-      const sortedByDist = teamOutfield.map(p => ({ idx: p.idx, d: vdist(p.pos, ballPos) })).sort((a, b) => a.d - b.d);
-      const myRank = sortedByDist.findIndex(s => s.idx === me.idx);
-      const isFirstPresser = myRank === 0;
-      const isSecondPresser = myRank === 1;
-      
-      // ★ DEF role: Maintain defensive line, only engage when very close
-      if (me.role === "DEF") {
-        // Loose ball nearby - go for it
-        if (isDribblerPushed && distToBall < 3.0) {
-          me.act = "move";
-          me.tgt = { ...b.pos };
-          me.face = vnorm(vsub(b.pos, me.pos));
-          return;
-        }
-        
-        // Close range AND I'm the closest presser: block carrier's path
-        if (distToBall < 7.0 && isFirstPresser) {
-          const carrierToGoal = vnorm(vsub(myGoal, carrier.pos));
-          const blockDist = Math.max(2.0, distToBall * 0.35);
-          const blockPoint = vadd(carrier.pos, vscl(carrierToGoal, blockDist));
-          const lateralShift = vscl(vperp(carrierToGoal), carrierDir.y * 1.2);
-          me.act = "move";
-          me.tgt = pitchClamp(vadd(blockPoint, lateralShift));
-          me.face = vnorm(vsub(carrier.pos, me.pos));
-          return;
-        }
-        
-        // ★ v9.3.0: All other DEFs maintain formation shape
-        // Shift entire defensive line toward ball side, but stay anchored to home
-        const ballShiftX = clamp((ballPos.x - me.home.x) * 0.25, -5.0, 5.0);
-        const ballShiftY = clamp((ballPos.y - me.home.y) * 0.3, -4.0, 4.0);
-        me.act = "move";
-        me.tgt = pitchClamp(v(me.home.x + ballShiftX, me.home.y + ballShiftY));
-        return;
-      }
-      
-      // ★ MID role: Zone-based defense, only closest MID presses
-      if (me.role === "MID") {
-        // Loose ball nearby
-        if (isDribblerPushed && distToBall < 3.0) {
-          me.act = "move";
-          me.tgt = { ...b.pos };
-          me.face = vnorm(vsub(b.pos, me.pos));
-          return;
-        }
-        
-        // Close range AND I'm first/second presser: intercept
-        if (distToBall < 6.0 && (isFirstPresser || isSecondPresser)) {
-          const aheadPoint = vadd(carrier.pos, vscl(carrierDir, Math.min(carrierSpeed * 0.6, 3.0)));
-          const cutoffPoint = vlerp(aheadPoint, myGoal, 0.08);
-          me.act = "move";
-          me.tgt = pitchClamp(cutoffPoint);
-          me.face = vnorm(vsub(carrier.pos, me.pos));
-          return;
-        }
-        
-        // ★ v9.3.0: Zone defense - shift home toward ball but maintain shape
-        const ballShiftXMid = clamp((ballPos.x - me.home.x) * 0.3, -4.0, 4.0);
-        const ballShiftYMid = clamp((ballPos.y - me.home.y) * 0.35, -5.0, 5.0);
-        me.act = "move";
-        me.tgt = pitchClamp(v(me.home.x + ballShiftXMid, me.home.y + ballShiftYMid));
-        return;
-      }
-      
-      // ★ FWD role: Press high in own zone
-      if (me.role === "FWD") {
-        if (distToBall < 5.0 && isFirstPresser) {
-          // Close: Press the carrier from front
-          const pressPoint = vlerp(carrier.pos, myGoal, 0.06);
-          me.act = "move";
-          me.tgt = pitchClamp(pressPoint);
-          me.face = vnorm(vsub(carrier.pos, me.pos));
-          return;
-        }
-        
-        // ★ v9.3.0: FWDs stay in their zone, shift slightly toward ball
-        const ballShiftX = clamp((ballPos.x - me.home.x) * 0.2, -3.0, 3.0);
-        const ballShiftY = clamp((ballPos.y - me.home.y) * 0.25, -3.0, 3.0);
-        me.act = "move";
-        me.tgt = pitchClamp(v(me.home.x + ballShiftX, me.home.y + ballShiftY));
-        return;
-      }
-      
-      // Fallback: slight shift toward ball from home
-      const shiftX = clamp((ballPos.x - me.home.x) * 0.2, -3.0, 3.0);
-      const shiftY = clamp((ballPos.y - me.home.y) * 0.2, -3.0, 3.0);
-      me.act = "move";
-      me.tgt = v(me.home.x + shiftX, me.home.y + shiftY);
-      return;
-    }
-    
-    // Default: Return to home
-    me.act = "move";
-    me.tgt = { ...me.home };
   }
+  const rank=st.pl.filter(q=>q.team===p.team&&!q.isGK&&participates(st,q))
+    .sort((a,c)=>vdist(a.pos,ball)-vdist(c.pos,ball)).indexOf(p);
+  const dist=vdist(p.pos,ball),ownGoal=v(-f*PExt.pitchHalfW,0);
+  const goalSide=vnorm(vsub(ownGoal,ball));
+  if(rank===0 && dist<(x>12?10:16)){
+    p.tgt=pitchClamp(vadd(vadd(ball,vscl(anchor.vel,.2)),vscl(goalSide,1.4)));
+    return;
+  }
+  if(rank===1 && dist<13){
+    p.tgt=pitchClamp(vadd(vadd(ball,vscl(goalSide,4.5)),v(0,clamp((p.home.y-y)*.28,-3,3))));
+    return;
+  }
+  const line=clamp(x-12,-46,-10);
+  const tx=line+(p.role==="DEF"?0:p.role==="MID"?10:23);
+  let cover=v(f*tx,p.home.y*.68+y*.33);
+  let threat:Player|undefined,range=10;
+  for(const q of st.pl){
+    if(q.team===p.team||q===anchor||q.isGK||!participates(st,q))continue;
+    const d=vdist(q.pos,cover);
+    if(d<range){range=d;threat=q}
+  }
+  if(threat && p.role!=="FWD"){
+    const shadow=vadd(threat.pos,vscl(vnorm(vsub(ownGoal,threat.pos)),1.6));
+    cover=vlerp(cover,shadow,p.role==="DEF"?.67:.46);
+  }
+  p.tgt=pitchClamp(cover);
 }
 
 // An arm across the running lane is distinct from a sustained pull from behind.
@@ -3550,7 +1907,7 @@ function separate(st:State){
 
 export function doKickOff(st: State, side?: number) {
   st.whistle=undefined;
-  for(const p of st.pl){p.motion=undefined;p.duelRest=0;p.arm=undefined;p.grip=0}
+  for(const p of st.pl){p.motion=undefined;p.breakout=undefined;p.passAndMoveTimer=0;p.duelRest=0;p.arm=undefined;p.grip=0}
   if (side !== undefined) st.koSide = side;
   
   const ccR = P.centerCircleR;  // Center circle radius (9.15m)
@@ -4346,11 +2703,8 @@ function advanceFlight(b:Ball,dt:number,scatter:boolean) {
       b.spinY *= decay;
     }
     
-    // ★ v9.8.0: Realistic grass friction
-    // Real grass: 14m/s ball travels ~15m before stopping (fric=0.985)
-    // Previous 0.92 was catastrophically high - ball only traveled 2.9m
-    // Airborne: 0.998 (minimal air resistance), Lob: 0.99, Ground: 0.985
-    const fric = b.z > 0.3 ? 0.998 : b.shot ? 0.993 : (b.lob > 0 ? 0.99 : 0.985);
+    // Ground retention per 1/60 second calibrated to pass speed.
+    const fric = b.z > 0.3 ? 0.998 : b.shot ? 0.993 : (b.lob > 0 ? 0.99 : 0.993);
     b.vel = vscl(b.vel, Math.pow(fric, dt * 60));
     
     // Lob decay
@@ -4404,11 +2758,21 @@ function positionKeeper(st:State,g:Player,dt:number) {
     }
   } else {
     // Cut the shooting angle by moving along the ball-to-goal line.
-    const step=hasBall?clamp(depth*.09,2,7):clamp(depth*.11,1,4.8);
+    // Close down a through runner before the strike, staying inside the box.
+    const duel=near && !b.free && !hasBall && depth<16 && Math.abs(b.pos.y)<10;
+    if(duel)low=.52;
+    const step=duel?clamp(depth*.30,1,4.5):hasBall?clamp(depth*.09,2,7):clamp(depth*.11,1,4.8);
     g.tgt=v(sign*(P.pitchHalfW-step),clamp(b.pos.y*step/Math.max(step,depth),-3.2,3.2));
     g.act="move";
+    if(duel && b.owner!==null && b.z<.55 && vdist(g.pos,b.pos)<.87 &&
+       vdist(st.pl[b.owner].pos,b.pos)>.46 && b.gkPunchedT<=0){
+      const attacker=st.pl[b.owner];
+      attacker.motion=undefined;attacker.breakout=undefined;
+      give(b,g.idx,st.pl,st,"gkCatch");
+      g.gkAnimState="catch";g.gkAnimTimer=.65;g.tgt={...g.pos};
+    }
     if (near && incoming && (b.shot || b.lastKickType==="LONG")) {
-      const reaction=.19/skill;
+      const reaction=(depth<12?.11:.19)/skill;
       const flight={...b,pos:{...b.pos},vel:{...b.vel}};
       let eta=0;
       while (eta<1.15 && (g.pos.x-flight.pos.x)*sign>.32 && flight.vel.x*sign>1) {
@@ -4418,7 +2782,7 @@ function positionKeeper(st:State,g:Player,dt:number) {
       if (pitchAge(st)>=reaction && (g.pos.x-flight.pos.x)*sign<.65 && Math.abs(flight.pos.y)<6) {
         const lateral=flight.pos.y-g.pos.y;
         g.tgt=v(g.pos.x,clamp(flight.pos.y,-4.5,4.5));
-        if (eta<.32) {
+        if (eta<.39) {
           lean=clamp(lateral/1.35,-1,1);
           lift=clamp((flight.z-1.1)/1.2,0,1);
           low=clamp((.95-flight.z)/.95,0,1);
@@ -4432,7 +2796,7 @@ function positionKeeper(st:State,g:Player,dt:number) {
     if (g.gkAnimState==="punch" && g.gkAnimTimer>0) g.tgt={...g.pos};
   }
   const recovering=(g.gkAnimState==="catch"||g.gkAnimState==="punch")&&g.gkAnimTimer>0;
-  const rate=recovering?(g.gkAnimTimer>.25?0:dt*5):dt*4.8*skill;
+  const rate=recovering?(g.gkAnimTimer>.25?0:dt*5):dt*5.8*skill;
   const approach=(value:number,target:number)=>value+clamp(target-value,-rate,rate);
   g.keeper={lean:approach(k.lean,lean),lift:approach(k.lift,lift),low:approach(k.low,low)};
 }
@@ -4452,7 +2816,7 @@ function keeperContact(st:State,previousZ:number) {
   if(passed>0 || (b.pos.x-plane)*side<0)return;
   const t=clamp((plane-b.prevPos.x)/(b.pos.x-b.prevPos.x||1),0,1);
   const contact=vlerp(b.prevPos,b.pos,t),z=previousZ+(b.z-previousZ)*t;
-  const dy=contact.y-g.pos.y, offset=dy-pose.lean*.72;
+  const dy=contact.y-g.pos.y, offset=dy-pose.lean*1.04;
   const reach=.52+.43*Math.abs(pose.lean)+.18*pose.low;
   const top=1.79+.74*pose.lift-.58*pose.low-.36*Math.abs(pose.lean);
   const key=g.isBlue?'blue':'red';
@@ -4559,6 +2923,7 @@ function contest(st:State,dt:number){
   const active=st.pl.filter(p=>!p.isGK&&(!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(p.idx)));
   let closest:Player|undefined, gap=7;
   for(const p of active){
+    p.passAndMoveTimer=Math.max(0,p.passAndMoveTimer-dt);
     p.duelRest=Math.max(0,(p.duelRest??0)-dt);
     const m=p.motion;
     if(m){
@@ -4569,7 +2934,9 @@ function contest(st:State,dt:number){
       }
       p.motion=expired || (m.kind==="delay") || (m.attack && p!==owner) ? undefined : {...m,t:m.t+dt};
       if(expired && m.attack && p===owner){
-        const team=p.team===-1?'blue':'red';
+        p.breakout={until:b.holdT+.86,dir:vnorm(vadd(m.dir,vscl(vperp(m.dir),m.side*.58)))};
+        p.dt=0;
+        const team=p.isBlue?'blue':'red';
         st.stats.dribbleSuccess[team]++;
         const stat=st.stats.playerStats[p.idx];if(stat)stat.dribbleSuccess++;
       }
@@ -4604,12 +2971,13 @@ function contest(st:State,dt:number){
       const ps=st.stats.playerStats[p.idx];if(ps)ps.tackles++;
     }else{
       p.motion={kind:"delay",t:0,duration:.2,dir:vnorm(vsub(owner.pos,p.pos)),side};
-      const cushion=clamp(1.32+.12*vlen(owner.vel)-.56*exposed,.95,2.1);
+      const cushion=clamp(1.68+.1*vlen(owner.vel)-.52*exposed,1.08,2.15);
       p.tgt=pitchClamp(vadd(intercept,vscl(toward,cushion)));
     }
   }
   // Read the marker first, then reassess the exit at foot plant.
   if(!owner.motion && !owner.duelRest && b.holdT>.32 && Math.abs(owner.pos.y)>17 &&
+      (owner.role!=="DEF" || -owner.team*owner.pos.x>18) &&
       -owner.team*owner.pos.x>-8 && -owner.team*owner.pos.x<49 && inControl(b,owner) && exposed<.78 && goalSide>0 && confronting(owner,p)){
     const f=v(-owner.team,0),normal=vperp(f);
     const room=(sign:number)=>{
@@ -4629,6 +2997,7 @@ function contest(st:State,dt:number){
     const openSide=opposite>0?left:right;
     // Crossing our path from the far shoulder is different from already
     // stepping past the ball. Sell the first direction while the marker closes.
+    if(Math.abs(offset)>1.55 && Math.abs(offset+.3*shift)>.75)return;
     const crossing=shift*offset<0 && Math.abs(offset)>1 && gap>2 && closing>0;
     const committed=(!crossing && Math.abs(shift)>2.1) || closing>3.6 || p.motion?.kind==="tackle";
     if(committed && openSide<1.65)return;
@@ -4641,7 +3010,7 @@ function contest(st:State,dt:number){
     if(!scissors && !committed && closing<.1 && Math.abs(shift)<.3)return;
     const kind=scissors?"stepover":committed || gap<1.25 || vlen(owner.vel)>6.8?"cut":"feint";
     owner.motion={kind,marker:p.idx,attack:true,t:0,duration:kind==="cut"?.68:.93,dir:f,side};
-    owner.duelRest=3.2;
+    owner.duelRest=4.5;
     st.stats.dribbleAttempts[owner.team===-1?'blue':'red']++;
     const ps=st.stats.playerStats[owner.idx];if(ps)ps.dribbles++;
     logDribbleAttempt(st,owner);
@@ -5003,30 +3372,13 @@ export function update(st: State, dt: number) {
           taker.tgt = { ...taker.pos };
           taker.act = "idle";
         }
+        const priorKick = st.ball.kickSeq;
         runSetPiece(st);
-        // ★ v11.21.1: Safety guard - clear setPieceRestart after runSetPiece
-        // CORNER and THROWIN: always clear immediately (runSetPiece executes in one shot)
-        // GOALKICK: keep alive if FWD not yet in position, but force-clear after 5s
-        if (st.setPieceRestart) {
-          if (sp.kind === "CORNER" || sp.kind === "THROWIN") {
-            // These set pieces execute immediately - always clear
-            st.setPieceRestart = null;
-          } else if (sp.kind === "GOALKICK") {
-            // FWD wait: only keep alive if within timeout
-            // ★ v11.36.0: Force-clear at 3.0s (same as runSetPiece waitTimeout threshold)
-            // Previously 5.0s caused 2-frame freeze after waitTimeout=true (timer reset to 0)
-            if (sp.fwdWaitTimer >= 3.0) {
-              st.setPieceRestart = null;
-            } else {
-              // ★ v11.30.0: Reset timer so runSetPiece is NOT called every frame
-              // Without this reset, sp.timer stays >= KICK_DUR and runSetPiece fires
-              // 60 times/sec during FWD wait, generating massive log spam.
-              sp.timer = 0;
-            }
-          } else {
-            // Unknown kind - always clear to prevent freeze
-            st.setPieceRestart = null;
-          }
+        // Only keep a goal kick pending while the keeper waits for teammates.
+        if (st.ball.kickSeq !== priorKick || sp.kind !== "GOALKICK" || sp.fwdWaitTimer >= 3) {
+          st.setPieceRestart = null;
+        } else {
+          sp.timer = 0;
         }
         return;
       }
@@ -5418,6 +3770,7 @@ export function update(st: State, dt: number) {
         const p = st.pl[i];
         // ★ v10.2.0: Per-player intercept radius
         if(p.motion?.kind==="slide")continue;
+        if(b.kickActive && p.idx===b.lastKickerIdx && pitchAge(st)<.55 && vlen(b.vel)>2)continue;
         if(p.isGK && (b.gkPunchedT>0 || b.z>.55))continue;
         const pInterceptR = PExt.interceptRadius * (p.cardMods?.interceptRadius ?? 1.0);
         // v8.9.0: Use foot distance if available, fallback to body distance
@@ -5891,10 +4244,16 @@ export function update(st: State, dt: number) {
     const moveMod = p.cardMods?.moveSpeed ?? 1.0;
     const dribMod = p.cardMods?.dribbleSpeed ?? 1.0;
     let maxSpeed = P.moveSpeed * moveMod;
+    if(!meet&&!m&&p.idx!==b.owner&&!p.isGK){
+      const nearBall=vdist(p.pos,b.pos);
+      const urgent=p.passAndMoveTimer>0 || nearBall<8 || dist>14 ||
+        (p.role==="DEF" && (b.pos.x-p.pos.x)*p.team>0);
+      if(!urgent)maxSpeed=Math.min(maxSpeed,3.6+Math.min(dist,10)*.19);
+    }
     if(p.isGK)maxSpeed=Math.min(maxSpeed,6.4);
     if (p.act === "dribble") maxSpeed = P.dribbleSpeed * dribMod;
     if (p.act === "carry") maxSpeed = P.dribbleSpeed * dribMod * 1.2;
-    if(p.idx===b.owner && !p.isGK && b.holdT<1.05 && dist<2.5)maxSpeed=Math.min(3.4,maxSpeed);
+    if(p.idx===b.owner && !p.isGK && dist<2.5)maxSpeed=Math.min(2.5,maxSpeed);
     
     // 1) Short-term stamina update
     const sprintThreshold = maxSpeed * 0.85;
