@@ -30,15 +30,15 @@ export function createArena(canvas) {
   }
   const white=basic({color:0xffffff}), steel=new T.MeshLambertMaterial({color:0x647383});
   const turf=texture(3072,2048,(c,w,h)=>{
-    c.fillStyle='#367434';c.fillRect(0,0,w,h);
+    c.fillStyle='#196644';c.fillRect(0,0,w,h);
     c.translate(w/2,h/2);c.scale(25,25);
     for(let i=0;i<20;i++){
-      c.fillStyle=i%2?'#368445':'#45954a';c.fillRect((i-10)*5.25,-34,5.26,68);
+      c.fillStyle=i%2?'#258448':'#349a4b';c.fillRect((i-10)*5.25,-34,5.26,68);
     }
-    for(let i=0;i<85000;i++){
-      c.fillStyle=rand()<.5?'#ffe95e17':'#0a271323';c.fillRect(rand()*122-61,rand()*82-41,.08+rand()*.13,.08);
+    for(let i=0;i<40000;i++){
+      c.fillStyle=rand()<.5?'#ffe95e17':'#0a271323';c.fillRect(rand()*122-61,rand()*82-41,.15+rand()*.15,.12);
     }
-    c.lineWidth=.13;c.strokeStyle='#faffef';c.fillStyle='#fff';
+    c.lineWidth=.17;c.strokeStyle='#faffef';c.fillStyle='#fff';
     function circle(x,y,r,a=0,b=6.284){c.beginPath();c.arc(x,y,r,a,b);c.stroke()}
     c.strokeRect(-52.5,-34,105,68);c.fillRect(-.06,-34,.12,68);
     circle(0,0,9.15);circle(0,0,.12);
@@ -49,7 +49,7 @@ export function createArena(canvas) {
       circle(52.5,34,1,Math.PI,1.5*Math.PI);circle(52.5,-34,1,Math.PI/2,Math.PI);
       c.restore();
     }
-    c.fillStyle='#10244552';c.beginPath();c.moveTo(-62,-42);c.lineTo(62,-42);c.lineTo(62,42);c.lineTo(47,42);c.lineTo(54,-25);c.lineTo(-62,-19);c.fill();
+    c.fillStyle='#10285860';c.beginPath();c.moveTo(-62,-42);c.lineTo(62,-42);c.lineTo(62,42);c.lineTo(47,42);c.lineTo(54,-25);c.lineTo(-62,-19);c.fill();
   });
   mesh(new T.PlaneGeometry(122.88,81.92,36,24),basic({map:turf}),0,0,0).rotation.x=-Math.PI/2;
   block(steel,0,-.22,0,152,.35,116);
@@ -125,14 +125,21 @@ export function createArena(canvas) {
   });
   const shadows=new T.InstancedMesh(new T.PlaneGeometry(),basic({map:shadowMap,transparent:true,depthWrite:false}),60);
   for(const m of [bodies,segments,shadows]){scene.add(m);m.frustumCulled=false;m.instanceMatrix.setUsage(T.DynamicDrawUsage)}
-  const ballGeo=new T.IcosahedronGeometry(.117,2);
+  const ballGeo=new T.IcosahedronGeometry(.134,2);
   const ball=mesh(ballGeo,new T.MeshLambertMaterial({color:0xffffff}),0,.12,0);
   const patch=new T.MeshLambertMaterial({color:0x102039});
   for(let i=0;i<12;i++){
-    const p=new T.Mesh(new T.CircleGeometry(.042,5),patch);
+    const p=new T.Mesh(new T.CircleGeometry(.049,5),patch);
     const y=1-(i+.5)/6,r=Math.sqrt(1-y*y);
-    p.position.set(r*Math.cos(i*2.4),y,r*Math.sin(i*2.4)).multiplyScalar(.118);
+    p.position.set(r*Math.cos(i*2.4),y,r*Math.sin(i*2.4)).multiplyScalar(.135);
     p.lookAt(p.position.clone().multiplyScalar(2));ball.add(p);
+  }
+  // Preserve a limited range of shade steps on both renderers.
+  for(const m of [bodies,segments]){
+    m.material.onBeforeCompile=shader=>{
+      shader.fragmentShader=shader.fragmentShader.replace('#include <opaque_fragment>',
+        'outgoingLight = floor(outgoingLight * 12.0 + 0.6) / 12.0;\n#include <opaque_fragment>');
+    };
   }
   const rigs=[];
   function player(p){
@@ -141,7 +148,7 @@ export function createArena(canvas) {
       const o=new T.Group();o.position.set(x,y,z);parent.add(o);return o;
     }
     const [skin,hair]=appearance(p);
-    const shirt=p.isGK?(p.isBlue?0xffbb18:0x8b4adc):p.isBlue?0x1359dc:0xd81934;
+    const shirt=p.isGK?(p.isBlue?0xffbb18:0x8b4adc):p.isBlue?0x2257fa:0xee1835;
     const shorts=p.isBlue?0x102654:0xfaffff,sock=p.isBlue?0xeaf4ff:0xbc1024;
 
     function part(parent,color,x,y,z,w,h,d,batch=bodies){
@@ -174,7 +181,7 @@ export function createArena(canvas) {
       part(arm,shirt,0,-.068,0,.082,.153,.089);
       part(arm,0xffffff,0,-.159,0,.074,.026,.075,segments);
       part(elbow,skin,0,-.114,0,.05,.165,.056);
-      part(elbow,p.isGK?0xb5ff41:skin,0,-.294,0,.048,.088,.053);
+      part(elbow,p.isGK?0xfff47d:skin,0,-.294,0,p.isGK?.086:.048,p.isGK?.125:.088,p.isGK?.08:.053);
       limbs.push({s,hip,knee,foot,arm,elbow});
     }
     const number=texture(96,96,c=>{
@@ -203,7 +210,7 @@ export function createArena(canvas) {
     if(!frames.length||frames.at(-1).time!==live.time){
       const b=live.ball;
       frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
-        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,
+        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
           pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
     }
     while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
@@ -214,7 +221,7 @@ export function createArena(canvas) {
     const width=canvas.clientWidth,height=canvas.clientHeight;
     if(!width||!height)return;
     if(w!==width||h!==height){
-      w=width;h=height;renderer.setPixelRatio(Math.min(1,devicePixelRatio,Math.sqrt(272000/(w*h))));
+      w=width;h=height;renderer.setPixelRatio(Math.min(1,devicePixelRatio,Math.sqrt(155000/(w*h))));
       renderer.setSize(w,h,false);camera.aspect=w/h;
     }
     const b=st.ball,dt=Math.min(.1,Math.max(0,(st.time-last)*22.5));last=st.time;
@@ -227,6 +234,9 @@ export function createArena(canvas) {
       const run=Math.min(1,rig.pace/6.4);
       rig.phase+=dt*(6+run*8)*Math.min(1,rig.pace*2);
       const future=live.pl[p.idx].strike;
+      const pose=p.keeper||{lean:0,lift:0,low:0};
+      const carrying=p.isGK&&b.owner===p.idx&&['catch','hold'].includes(p.gkAnimState);
+      const crouch=pose.low, reach=pose.lift, lean=pose.lean*Math.sin(rig.turn);
       const shot=future&&future.time<=st.time+.245/22.5?future:p.strike;
       const age=shot?(st.time-shot.time)*22.5:1;
       const prepare=ease((age+.23)/.22),recover=ease((age-.1)/.29);
@@ -252,8 +262,12 @@ export function createArena(canvas) {
       const gait=run*(1-kick);
       root.position.set(p.pos.x,.953+gait*(.067*Math.sin(rig.phase)**2-.057)-kick*.024+jump,-p.pos.y);
       root.rotation.y=rig.turn;
+      root.position.y+=reach*.32-crouch*.33;
+      root.position.z-=pose.lean*.29;
       trunk.rotation.set(.07+gait*.24+kick*.09,Math.sin(rig.phase)*gait*.2+
         side*(wind*.38-follow*.28),Math.cos(rig.phase)*gait*.05-side*kick*.105);
+      trunk.rotation.z-=lean*1.04;
+      trunk.rotation.x+=crouch*.45;
       const gaze=Math.atan2(b.pos.x-p.pos.x,p.pos.y-b.pos.y);
       head.rotation.x=-gait*.21+.1*kick;
       head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
@@ -268,6 +282,24 @@ export function createArena(canvas) {
         arm.rotation.z=s*(.15+gait*.1+kick*(active?.28:.61));
         arm.rotation.x=.18-gait*.76*swing+(active?1:-1)*(follow-wind)*.55;
         elbow.rotation.x=-.33-gait*.87-kick*.31;
+        if(p.isGK&&!kick){
+          const dive=Math.abs(lean);
+          const stretch=reach+dive+crouch;
+          hip.rotation.x-=crouch*.84;
+          knee.rotation.x+=crouch*1.52;
+          hip.rotation.z=s*(.12+crouch*.21);
+          arm.rotation.z=s*(.39+dive*.29)-lean*.72;
+          arm.rotation.x=-.39-reach*2.14-crouch*.25;
+          elbow.rotation.x=-.42-reach*.1;
+          if(carrying){
+            arm.rotation.z=-s*.15;
+            arm.rotation.x=-.29-crouch*.25;
+            elbow.rotation.x=-1.51+crouch*1.1;
+          }else if(stretch>.1){
+            arm.rotation.x-=dive*.53;
+            elbow.rotation.x=-.22;
+          }
+        }
       }
       root.updateMatrixWorld(true);
       for(const [batch,o,color] of parts){
@@ -277,7 +309,7 @@ export function createArena(canvas) {
     }
     let bx=b.pos.x,by=b.pos.y;
     const next=b.owner==null?null:live.pl[b.owner].strike;
-    if(next&&next.time>st.time){
+    if(next&&next.time>st.time && !(st.pl[b.owner].isGK&&b.z>.1)){
       const p=st.pl[b.owner],d=next.direction,side=next.foot==='L'?1:-1;
       const settle=ease(1-(next.time-st.time)*22.5/.17);
       bx+=(p.pos.x+.35*d.x-.15*side*d.y-bx)*settle;
@@ -353,7 +385,7 @@ function software(canvas){
       if(lit){
         const a=n[i],b=n[i+1],d=n[i+2];
         const X=ne[0]*a+ne[3]*b+ne[6]*d,Y=ne[1]*a+ne[4]*b+ne[7]*d,Z=ne[2]*a+ne[5]*b+ne[8]*d;
-        light[j]=.7+.4*Math.max(0,(X*sun.x+Y*sun.y+Z*sun.z)/Math.sqrt(X*X+Y*Y+Z*Z));
+        light[j]=.64+.16*Math.round(3*Math.max(0,(X*sun.x+Y*sun.y+Z*sun.z)/Math.sqrt(X*X+Y*Y+Z*Z)));
       }else light[j]=1;
     }
     const ix=g.index?.array;
@@ -387,7 +419,7 @@ function software(canvas){
     }
   }
   return {setPixelRatio(){},dispose(){},setSize(W,H){
-    const scale=Math.min(1,Math.sqrt(272000/(W*H)));
+    const scale=Math.min(1,Math.sqrt(155000/(W*H)));
     w=canvas.width=Math.round(W*scale);h=canvas.height=Math.round(H*scale);
     frame=c.createImageData(w,h);colors=frame.data;depth=new Float32Array(w*h);
   },render(scene,camera){

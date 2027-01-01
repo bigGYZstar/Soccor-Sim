@@ -1,3 +1,4 @@
+import '../game/match.css';
 import { cards, squads } from '../game/roster.js';
 import { createArena } from '../game/arena.js';
 import { SPEED_MULTIPLIERS } from '../game/types';
@@ -1521,8 +1522,8 @@ function SpeedToggle({ speed, onToggle, onSetMode }: { speed: SpeedMode; onToggl
               background: isActive ? SPEED_COLORS[mode] : RETRO_DARK,
               border: `1.5px solid ${SPEED_COLORS[mode]}`,
               color: isActive ? "#000" : SPEED_COLORS[mode],
-              fontFamily: "monospace",
-              fontSize: "clamp(8px, 2vw, 13px)",
+              fontFamily: "Stadium16, monospace",
+              fontSize: "clamp(10px, 2vw, 16px)",
               padding: "8px 4px",
               cursor: "pointer",
               letterSpacing: "0.5px",
@@ -1639,8 +1640,8 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
       arena.draw(state,mode,zoom,angle);
       const w=canvas.clientWidth,h=canvas.clientHeight;
       ctx.clearRect(0,0,w,h);ctx.save();ctx.translate(w/2,14);
-      ctx.fillStyle='#07192cee';ctx.fillRect(-127,0,254,36);
-      ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='bold 15px monospace';
+      ctx.fillStyle='#101542';ctx.fillRect(-127,0,254,36);ctx.strokeStyle='#fff4be';ctx.lineWidth=2;ctx.strokeRect(-127,0,254,36);
+      ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='16px Stadium16, monospace';
       ctx.fillStyle='#fff';ctx.fillText('BLU  '+state.scoreBlue+' – '+state.scoreRed+'  RED',-48,18);
       const t=Math.floor(state.matchClock*60+.00001);
       ctx.fillStyle='#c9ff62';ctx.fillText((state.half===1?'前 ':'後 ')+String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'),75,18);
@@ -1973,7 +1974,7 @@ function GameScreen({ blueFormation, redFormation, onBack, blueCards, redCards, 
           touchAction: "none" 
         }}
       />
-      <button style={{position:'absolute',right:10,top:window.innerWidth<480?60:16,background:'#0b1929dd',color:'white',padding:'7px 12px',borderRadius:6,fontSize:13}}
+      <button style={{position:'absolute',right:10,top:window.innerWidth<480?60:16,background:'#0b1929dd',color:'white',padding:'7px 12px',border:'2px solid #ffefc5',font:'16px Stadium16,monospace'}}
         onClick={()=>{camera.current={mode:(view+1)%5,angle:0,zoom:1};setView(camera.current.mode);}}>
         {['3D 追尾','3D 中継','3D ピッチ','3D 全景','2D 戦術'][view]} ⇄
       </button>

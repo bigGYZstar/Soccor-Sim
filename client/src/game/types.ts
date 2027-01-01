@@ -248,6 +248,7 @@ export interface Player {
   committedRunTarget: V | null; // Locked target position for committed run (null = no active run)
   committedRunTimer: number;    // Time remaining for committed run (0 = expired)
   // ★ v11.20.0: GK animation state for catch/punch/hold visuals
+  keeper?: {lean:number; lift:number; low:number};
   gkAnimState: "none" | "catch" | "punch" | "hold";  // Current GK action animation
   gkAnimTimer: number;   // Remaining time for current GK animation
   gkPunchDir: V | null;  // Direction of punch (for arm extension drawing)

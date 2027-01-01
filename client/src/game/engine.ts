@@ -5,7 +5,7 @@ import { State, Player, Ball, Role, V, Trail, Foot, FootSide, FootParams, SPEED_
 import { P, FORMATIONS, FormationId } from './constants';
 import {
   v, vadd, vsub, vscl, vlen, vnorm, vdist, vdot, vlerp, vang,
-  clamp, rng, pitchClamp, vmove, distSegmentToPoint
+  clamp, rng, pitchClamp, vmove
 } from './math';
 import {
   emitLog,
@@ -35,11 +35,6 @@ const PExt = {
   // i.e., 2.75m inside the goal area from the goal line
   goalKickX: 52.5 - 5.5 * 0.5,  // = 49.75m from center (goal area center)
   gkSaveEnabled: true,
-  gkSaveRadius: 0.9,
-  gkSaveBase: 0.30,  // v11.32.1: Reduced from 0.45 for realistic goal rate (12m->~65%)
-  gkSaveAngleBonus: 0.15,  // v11.32.0: Reduced from 0.20
-  gkParryChance: 0.25,
-  gkHoldCooldown: 0.6,
   longPassMinDist: 8,
   longPassMaxDist: 22,
   throwInMaxDist: 30,  // ★ v11.36.0: Expanded from 12m to cover full pitch (VFAST fix)
@@ -561,11 +556,9 @@ export function atkFactor(st: State, team: number): number {
   return 0.5 + getAtkLevel(st, team) * 0.05;
 }
 
-export function checkGoal(pos: V): number {
-  if (Math.abs(pos.y) > PExt.goalHalfH) return 0;
-  if (pos.x < -PExt.pitchHalfW - PExt.goalDepth) return -1;
-  if (pos.x > PExt.pitchHalfW + PExt.goalDepth) return 1;
-  return 0;
+export function checkGoal(pos: V,z=0): number {
+  if(Math.abs(pos.y)+BALL_R>P.goalHalfH || z+2*BALL_R>BAR)return 0;
+  return Math.abs(pos.x)>=P.pitchHalfW+BALL_R?Math.sign(pos.x):0;
 }
 
 export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "intercept" | "pickup" | "gkCatch" | "rebound" | "setpiece" | "receive" = "pickup") {
@@ -575,7 +568,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   
   // v8.8.4: Auto-infer reason from recent kick context
   let inferredReason = reason;
-  const recentKick = (st.time - ball.lastKickTime) < 2.0;
+  const recentKick = pitchAge(st) < 2.0;
   const isPassLike = ball.kickKind === "PASS" || ball.kickKind === "LONG";
   
   if (recentKick && isPassLike && ball.kickTeam !== 0) {
@@ -660,8 +653,15 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
     st.turnoverTeam = prevOwnerTeam;  // Team that lost possession
   }
   
+  const touchHeight=ball.z;
+  grounded(ball);
+  if(reason==="pickup"&&touchHeight>0)ball.z=touchHeight;
+  ball.intendedReceiverIdx=null;
   ball.owner = idx; ball.free = false; ball.shot = false;
-  ball.pos = { ...pl[idx].pos }; ball.vel = v(0, 0);
+  // Preserve the actual first touch, then settle toward a foot over several ticks.
+  if(reason==="setpiece" || vdist(ball.pos,pl[idx].pos)>1.6)ball.pos={...pl[idx].pos};
+  ball.vel=v(0,0);
+  pl[idx].dribbleTouchPhase=-Math.PI/2;
   ball.lastTouchTeam = pl[idx].team;
   ball.holdT = 0;  // v8.7.1: Reset hold timer when new owner acquired
   // v8.7.4: Record ax and time for progress check
@@ -678,6 +678,11 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
 export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, tgt: V, isLong: boolean = false, customErr?: number) {
   const b = st.ball;
   const kicker = st.pl[kickerIdx];
+  const handRelease=kicker.isGK&&b.owner===kickerIdx&&b.z>.65;
+  if (kicker.isGK) {
+    kicker.gkAnimState="none"; kicker.gkAnimTimer=0;
+    b.gkPunchedT=0;
+  }
   if (b.owner !== null) b.lastTouchTeam = st.pl[b.owner].team;
   
   // ★ v8.9.0: Choose which foot to use and apply accuracy modifier
@@ -760,7 +765,8 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   
   // ★ v8.9.0: Reset ball position to the actual foot that kicked it
   const contact = calcFootPositions(kicker.pos, dir);
-  b.pos = vadd(usedFoot === "L" ? contact.left : contact.right, vscl(dir, 0.15));
+  const strikePoint = vadd(usedFoot === "L" ? contact.left : contact.right, vscl(dir, .15));
+  b.pos = b.owner===kickerIdx ? vmove(b.pos,strikePoint,.28) : strikePoint;
   
   st.trail = { start: kicker.pos, end: finalTarget, shot, longPass: isLong, t: PExt.trailDuration };
   
@@ -885,6 +891,10 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
     b.z = 0;
   }
   
+  if(handRelease && !isLong && !shot){
+    b.pos=vadd(kicker.pos,vscl(dir,.44)); b.z=.78;b.vz=.6;
+    b.spinX=b.spinY=0;
+  }
   // v8.8.2: Track shot statistics
   if (shot) {
     const team = kicker.team === -1 ? 'blue' : 'red';
@@ -929,7 +939,7 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   // ★ v11.29.0: Strong shots (run-up + high speed) get larger, longer swing animation
   const kickFoot = usedFoot === "L" ? kicker.leftFoot : kicker.rightFoot;
   const shotPower = shot ? Math.min(finalSpd / 30.0, 1.0) : 0.3; // 0..1 power scale
-  kicker.strike = {time: st.time, direction: {...dir}, foot: usedFoot,
+  kicker.strike = handRelease && !isLong ? undefined : {time: st.time, direction: {...dir}, foot: usedFoot,
     power: shot ? shotPower : isLong ? .65 : .3, inside: b.kickStyle === "inside"};
   const swingDurationMul = shot ? (0.8 + shotPower * 0.8) : 1.0; // Strong shot: up to 1.6x longer
   const swingDistMul = shot ? (0.8 + shotPower * 0.7) : 1.0;     // Strong shot: up to 1.5x wider
@@ -1820,7 +1830,7 @@ export function decideHasBall(st: State, idx: number) {
   // }
   
   // ★ v11.25.0: GK catch/hold - realistic distribution with situational awareness
-  if (me.isGK && me.act === "carry") {
+  if (me.isGK) {
     const carryTime = st.ball.holdT;
     const gkDecision = me.cardMods?.gkDecision ?? 1.0;       // 0.80-1.20: situational awareness
     const gkDistrib  = me.cardMods?.gkDistribution ?? 1.0;   // 0.80-1.20: distribution quality
@@ -2091,7 +2101,14 @@ export function decideHasBall(st: State, idx: number) {
     const axEarly = me.pos.x * (-me.team);
     // ★ v11.31.0: Reduced from 35m to 27m; penalty area (≤16.5m) always shoots if angle OK
     const inPenArea = distToGoalEarly <= 16.5;
-    if ((distToGoalEarly < 27.0 || inPenArea) && axEarly > 5.0) {  // In opponent half (5m+), within 27m or in pen area
+    // Outside the area favour building the attack when the lane is blocked.
+    const lane=vnorm(vsub(gc,me.pos));
+    const blocked=st.pl.some(q=>{
+      if(q.team===me.team||q.isGK)return false;
+      const rel=vsub(q.pos,me.pos),along=vdot(rel,lane);
+      return along>0 && along<distToGoalEarly && Math.abs(vdot(rel,vperp(lane)))<1.1;
+    });
+    if ((inPenArea || (!blocked && distToGoalEarly < 22 && st.ball.holdT>.45)) && axEarly > 5.0) {  // In opponent half (5m+), within 27m or in pen area
       const toGoal = vsub(gc, me.pos);
       const angle = Math.abs(Math.atan2(toGoal.y, toGoal.x * -me.team) * (180 / Math.PI));
       let shotAngle = 90;
@@ -2111,9 +2128,20 @@ export function decideHasBall(st: State, idx: number) {
     }
   }
 
+  // With room, use the first touch to open up before choosing a pass.
+  // Immediate attempts remain possible under pressure and inside the box.
+  if(!me.isGK && st.ball.holdT<1.05 && vdist(me.pos,gc)>17){
+    const open=st.pl.every(q=>q.team===me.team || vdist(q.pos,me.pos)>3.6);
+    if(open){
+      const ahead=vnorm(vsub(gc,me.pos));
+      me.tgt=pitchClamp(vadd(me.pos,vscl(ahead,2.1)));
+      me.act="carry";me.face=ahead;
+      return;
+    }
+  }
   // ★ v9.21.0: FORWARD CARRY PRIORITY - if path to goal is clear, carry forward immediately
   // This check happens BEFORE carry state lock to ensure first-touch carry toward goal
-  if (!me.isGK && st.ball.holdT < 0.15) {
+  if (!me.isGK && st.ball.holdT < 0.32) {
     const toGoalDir = vnorm(vsub(gc, me.pos));
     const fwdDir = v(-me.team, 0);
     // Check if facing roughly toward goal (within 90 degrees)
@@ -2628,6 +2656,7 @@ export function decideNoBall(st: State, idx: number) {
   const myTeamHasBall = ballOwner && ballOwner.team === me.team;
   
   // ★ v9.3.0: Stack dispersion - return to home positions when clustered
+  if (me.isGK) return; // positionKeeper owns all off-ball movement.
   if (st.stackDetection.isStacked && !me.isGK) {
     const distToBall = vlen(vsub(b.pos, me.pos));
     if (distToBall < 4.0) {
@@ -2674,7 +2703,7 @@ export function decideNoBall(st: State, idx: number) {
   
   // ★ v9.8.0: Intended receiver moves toward incoming ball
   // In real soccer, the receiver always moves toward the pass to receive it
-  if (b.free && b.kickActive && b.intendedReceiverIdx === idx && b.kickTeam === me.team) {
+  if (b.free && !b.shot && b.kickActive && b.intendedReceiverIdx === idx && b.kickTeam === me.team) {
     // The physics step computes this target more frequently than tactical decisions.
     me.act = "move";
     return;
@@ -2687,20 +2716,7 @@ export function decideNoBall(st: State, idx: number) {
     const isOwnHalf = (carrier.pos.x * me.team) > 0;
     let baseTgt = v(me.home.x, me.home.y);
 
-    // ① GK's +1 buildup participation
-    // ★ v10.7.0: GK stays closer to goal to be ready for counter-attacks
-    if (me.isGK) {
-      if (isOwnHalf) {
-        // During own-half buildup, position in penalty area between CBs as "back +1"
-        // But don't go too far from goal
-        baseTgt = v(me.team * (PExt.pitchHalfW - 4.0), carrier.pos.y * 0.2);
-      } else {
-        // When pushed into opponent half, maintain high line but not too far
-        baseTgt = v(me.team * (PExt.pitchHalfW - 8.0), 0);
-      }
-    }
-    // ② FWD role division - ★ v9.17.0: Aggressive forward positioning based on opponent lines
-    else if (me.role === "FWD") {
+    if (me.role === "FWD") {
       const attackDir = -me.team;
       const push = st.possessionPush.team === me.team ? st.possessionPush.pushLevel : 0;
       const isWideFwd = (me.posLabel === "LW" || me.posLabel === "RW") && Math.abs(me.home.y) > 10.0;
@@ -3263,90 +3279,7 @@ export function decideNoBall(st: State, idx: number) {
     const ballPos = b.free ? b.pos : (ballOwner ? ballOwner.pos : b.pos);
     const distToBall = vdist(me.pos, ballPos);
     
-    // ★ v10.7.0: GK actively chases loose balls in their area (especially dropped shots)
-    if (me.isGK) {
-      const distGKToBall = vdist(me.pos, ballPos);
-      const myGoalX = me.team * PExt.pitchHalfW;
-      const ballDistFromGoal = Math.abs(ballPos.x - myGoalX);
-      // GK should chase loose balls that are:
-      // 1. Within penalty area distance (~16.5m from goal line)
-      // 2. Free (no one owns them)
-      // 3. Especially if it's a shot that's slowing down
-      const inGKZone = ballDistFromGoal < 20.0; // Slightly wider than penalty area
-      const ballSpeed = vlen(b.vel);
-      const isSlowBall = ballSpeed < 8.0;
-      const isShotDrop = b.shot && isSlowBall;
-      
-      // ★ v11.33.0: GK should NOT chase the ball during an active shot (b.shot=true && fast)
-      // GK can only save from their current position (realistic reaction time)
-      // Exception: very slow shots (< 8 m/s) where GK has time to react and move
-      if (b.free && inGKZone && (distGKToBall < 12.0 || isShotDrop)) {
-        if (b.shot && !isSlowBall) {
-          // Active fast shot: GK stays in position, save is determined by distSegmentToPoint
-          // Do NOT move toward ball - only the save radius check in physics handles this
-          me.face = vnorm(vsub(ballPos, me.pos));
-          return;
-        }
-        // Actively go collect the ball (loose ball or slow shot)
-        me.act = "move";
-        // Predict where ball will be
-        const predictT = Math.min(distGKToBall / Math.max(PExt.moveSpeed, 1), 1.0);
-        const predictedBallPos = vadd(ballPos, vscl(b.vel, predictT * 0.5));
-        me.tgt = pitchClamp(predictedBallPos);
-        me.face = vnorm(vsub(ballPos, me.pos));
-        return;
-      }
-      // ★ v11.29.0: GK positioning considers DF coverage (angle-based)
-      // GK positions to cover the side NOT covered by defenders
-      // This is modulated by gkDecision (higher = smarter positioning)
-      if (ballOwner && ballOwner.team !== me.team) {
-        const carrier = ballOwner;
-        const myGoalCenter = v(me.team * PExt.pitchHalfW, 0);
-        const goalHalfH = PExt.goalHalfH;
-        
-        // Find defenders between carrier and goal
-        const myDefs = st.pl.filter(p => p.team === me.team && !p.isGK && p.role === "DEF");
-        
-        // Calculate which side of the goal each DF is covering
-        // DF covers the angle from carrier to the goal side they're on
-        let defCoveredY = 0; // Net lateral coverage by defenders (positive = right side covered)
-        for (const df of myDefs) {
-          const carrierToGoal = vsub(myGoalCenter, carrier.pos);
-          const dfDist = vdist(df.pos, carrier.pos);
-          if (dfDist < 18.0) { // Only count nearby defenders
-            // Defender's lateral position relative to shot line
-            const shotLineNorm = vnorm(carrierToGoal);
-            const dfRelative = vsub(df.pos, carrier.pos);
-            const lateralCoverage = vdot(dfRelative, vperp(shotLineNorm));
-            defCoveredY += lateralCoverage * (1.0 / Math.max(dfDist, 1.0));
-          }
-        }
-        
-        // GK should shift OPPOSITE to where defenders are covering
-        // If defenders cover right (defCoveredY > 0), GK shifts left
-        const gkDecision = me.cardMods?.gkDecision ?? 1.0;
-        const gkShiftScale = clamp(gkDecision * 0.6, 0.3, 0.9); // 0.3-0.9 based on decision
-        const maxGKShift = goalHalfH * 0.7; // Max shift: 70% of half-goal width
-        const gkYShift = clamp(-defCoveredY * gkShiftScale * 0.15, -maxGKShift, maxGKShift);
-        
-        // Also shift toward ball's Y position (basic angle coverage)
-        const ballYCoverage = clamp(carrier.pos.y * 0.25, -goalHalfH * 0.6, goalHalfH * 0.6);
-        const finalGKY = gkYShift * 0.5 + ballYCoverage * 0.5;
-        
-        // GK stays close to goal line but adjusts Y
-        const gkHomeX = me.home.x; // Stay near goal line
-        me.act = "move";
-        me.tgt = pitchClamp(v(gkHomeX, finalGKY));
-        me.face = vnorm(vsub(carrier.pos, me.pos));
-        return;
-      }
-      // Default: stay home
-      me.act = "move";
-      me.tgt = { ...me.home };
-      return;
-    }
-    
-    // Free ball: Only closest player chases, others maintain shape
+
     if (b.free) {
       if (distToBall < 12.0) {
         const myTeamClosest = nearest(st, b.pos, me.team);
@@ -3599,6 +3532,13 @@ export function doKickOff(st: State, side?: number) {
     p.staminaShort = 1;
   }
   
+  grounded(st.ball);
+  st.ball.gkPunchedT=0;
+  st.ball.shot=st.ball.kickActive=false;
+  st.ball.intendedReceiverIdx=null;
+  for(const g of st.pl)if(g.isGK){
+    g.gkAnimState="none"; g.gkAnimTimer=0; g.keeper=undefined;
+  }
   // Place ball at center spot
   st.ball.pos = v(0, 0);
   st.ball.vel = v(0, 0);
@@ -3641,6 +3581,12 @@ export function doKickOff(st: State, side?: number) {
     st.pl[taker2Idx].face = v(-st.koSide, 0);
   }
   
+  // Teleporting to a restart also invalidates cached foot transforms.
+  st.ball.holdT=0;
+  for(const p of st.pl){
+    p.strike=undefined; p.act="idle"; p.tgt={...p.pos};
+    p.leftFoot=mkFoot("L",p.pos,p.face); p.rightFoot=mkFoot("R",p.pos,p.face);
+  }
   // Set kickoff state
   st.kickoffReady = true;
   st.kickoffCountdown = P.kickoffCountdown;
@@ -4246,40 +4192,253 @@ export function startThrowIn(st: State, throwerIdx: number, targetPos: V) {
   st.pauseT = PExt.restartPause;
 }
 
-// Forecast one shared path per physics step. Do not predict random bounce
-// scatter or duel outcomes. Re-plan from the observed velocity after impact.
-function receptionPath(b: Ball) {
-  let {x,y}=b.pos, vx=b.vel.x, vy=b.vel.y;
-  let {z,vz,spinX,spinY,lob}=b;
-  const points: {pos: V; time: number}[]=[];
-  const dt=1/60, decay=Math.exp(-b.spinDecay*dt);
-  for(let i=1;i<=180;i++){
-    x+=vx*dt; y+=vy*dt;
-    if(Math.abs(x)>P.pitchHalfW || Math.abs(y)>P.pitchHalfH)break;
-    const speed=Math.hypot(vx,vy);
-    if(speed>.5){
-      const bend=Math.abs(spinX)>.05?spinX*(z > .3 ? .030 : .018)*dt:0;
-      const prev=vx;
-      vx-=vy*bend; vy+=prev*bend;
-      if(z>0&&Math.abs(spinY)>.05)vz-=spinY*speed*.018*dt;
-    }
-    if(z>0||vz>0){
-      z+=vz*dt; vz-=9.81*dt;
-      if(z<=0&&vz<0){
-        z=0;
-        const loss=spinY < -1.5 ? .5 : spinY < -.5 ? .7 : spinY>.5 ? 1.05 : .9;
-        vx*=loss;vy*=loss;
-        vz*=-1*(spinY < -1.5 ? .1 : spinY < -.5 ? .2 : spinY>.5 ? .55 : .4);
-        if(vz<.3)vz=0;
+function advanceFlight(b:Ball,dt:number,scatter:boolean) {
+    // Free ball movement
+    b.pos = vadd(b.pos, vscl(b.vel, dt));
+    
+    // ★ v11.4.0: Apply spin curve to ball trajectory (Magnus effect)
+    // Side spin (spinX): lateral deflection - ball curves away from kicking foot
+    // Back spin (spinY < 0): Magnus lift - ball floats and extends in air
+    // Top spin (spinY > 0): Magnus dip - ball dips faster
+    const speed = vlen(b.vel);
+    if (speed > 0.5) {
+      // --- Side spin (spinX): lateral curve ---
+      if (Math.abs(b.spinX) > 0.05) {
+        const perpX = -b.vel.y / speed;
+        const perpY = b.vel.x / speed;
+        const magnusFactor = b.z > 0.3 ? 0.030 : 0.018; // More curve in air
+        const curveMag = b.spinX * speed * magnusFactor * dt;
+        b.vel.x += perpX * curveMag;
+        b.vel.y += perpY * curveMag;
+      }
+      // --- Back/top spin (spinY): vertical Magnus effect ---
+      // Backspin (spinY < 0): reduces gravity effect => ball floats/extends
+      // Topspin (spinY > 0): adds to gravity effect => ball dips faster
+      if (Math.abs(b.spinY) > 0.05 && b.z > 0) {
+        // Magnus vertical force: proportional to spin and speed
+        // Backspin on a kicked ball creates upward lift (like a slice in golf)
+        const vertMagnusFactor = 0.018; // Tuned for football
+        const vertForce = -b.spinY * speed * vertMagnusFactor; // negative spinY = upward force
+        b.vz += vertForce * dt;
       }
     }
-    spinX*=decay;spinY*=decay;
-    const drag=z > .3 ? .998 : lob > 0 ? .99 : .985;
-    vx*=drag;vy*=drag;lob=Math.max(0,lob-1.5*dt);
-    // Ignore the rising part of a lofted pass and points above playing height.
-    if(i*dt>=b.cooldown && z<1.5 && !(vz>1 && z+vz*vz/19.62>1.5)){
-      if(i%3===0 || speed<.1)points.push({pos:v(x,y),time:i*dt});
-      if(speed<.1 && z===0)break;
+    
+    // ★ v9.4.0: Z-axis physics (gravity, bounce)
+    if (b.z > 0 || b.vz > 0) {
+      b.z += b.vz * dt;
+      b.vz -= 9.81 * dt; // Gravity
+      
+      // Ground bounce
+      if (b.z <= 0 && b.vz < 0) {
+        b.z = 0;
+        // ★ v11.24.0: Track recent bounce time for GK catch difficulty
+        b.recentBounceT = 0;  // Just bounced
+        // ★ v11.15.0: Backspin reduces bounce and forward speed (realistic ball behavior)
+        // Strong backspin: ball nearly stops on landing (like a slice shot)
+        // Mild backspin: reduced bounce
+        // No spin: normal bounce
+        let bounceFactor: number;
+        let groundFriction: number;
+        if (b.spinY < -1.5) {
+          bounceFactor = 0.10; // Very strong backspin: ball dies on landing
+          groundFriction = 0.50; // Significant forward speed loss
+        } else if (b.spinY < -0.5) {
+          bounceFactor = 0.20; // Moderate backspin: low bounce
+          groundFriction = 0.70;
+        } else if (b.spinY > 0.5) {
+          bounceFactor = 0.55; // Topspin: higher bounce
+          groundFriction = 1.05; // Slight speed increase on bounce (topspin)
+        } else {
+          bounceFactor = 0.40; // Normal bounce
+          groundFriction = 0.90;
+        }
+        b.vz = -b.vz * bounceFactor;
+        b.vel = vscl(b.vel, groundFriction);
+        
+        // ★ v9.15.0: Lofted ball bounce adds lateral deviation (unpredictable bounce)
+        if (scatter && b.lob > 0.2) {
+          const bounceDeviation = b.lob * 0.8; // More lob = more deviation
+          b.vel.x += rng(-bounceDeviation, bounceDeviation);
+          b.vel.y += rng(-bounceDeviation, bounceDeviation);
+        }
+        
+        // Small bounces just stop
+        if (Math.abs(b.vz) < 0.3) {
+          b.vz = 0;
+          b.z = 0;
+        }
+      }
+    }
+    
+    // ★ v11.24.0: Update recent bounce timer and GK punch cooldown
+    if (b.recentBounceT < Infinity) b.recentBounceT += dt;
+    if (b.gkPunchedT > 0) b.gkPunchedT = Math.max(0, b.gkPunchedT - dt);
+    
+    // ★ v9.4.0: Spin decay over time
+    if (Math.abs(b.spinX) > 0.01 || Math.abs(b.spinY) > 0.01) {
+      const decay = Math.exp(-b.spinDecay * dt);
+      b.spinX *= decay;
+      b.spinY *= decay;
+    }
+    
+    // ★ v9.8.0: Realistic grass friction
+    // Real grass: 14m/s ball travels ~15m before stopping (fric=0.985)
+    // Previous 0.92 was catastrophically high - ball only traveled 2.9m
+    // Airborne: 0.998 (minimal air resistance), Lob: 0.99, Ground: 0.985
+    const fric = b.z > 0.3 ? 0.998 : b.shot ? 0.993 : (b.lob > 0 ? 0.99 : 0.985);
+    b.vel = vscl(b.vel, Math.pow(fric, dt * 60));
+    
+    // Lob decay
+    if (b.lob > 0) {
+      b.lob = Math.max(0, b.lob - dt * 1.5);
+    }
+    
+    // Dead ball
+    // ★ v11.36.0: Use Math.max(0.5, dt*1.5) to prevent immediate reset in VFAST mode
+    // In VFAST, dt=0.90s/frame, so b.dead=0.90>0.5 would reset velocity in same frame as kick
+    if (vlen(b.vel) < 0.1) {
+      b.dead += dt;
+      if (b.dead > Math.max(0.5, dt * 1.5)) {
+        b.vel = v(0, 0);
+      }
+    } else {
+      b.dead = 0;
+    }
+    
+}
+
+// Times below are pitch seconds. z is the height of the bottom of the ball.
+const BALL_R = .11, BAR = 2.44;
+const pitchAge = (st:State) => (st.time-st.ball.lastKickTime)*5400/P.matchDuration;
+function grounded(b:Ball) {
+  b.z=b.vz=b.lob=b.spinX=b.spinY=b.dead=0;
+  b.recentBounceT=Infinity;
+}
+function inBox(team:number, pos:V) {
+  return pos.x*team>=P.pitchHalfW-16.5 && pos.x*team<=P.pitchHalfW && Math.abs(pos.y)<=20.16;
+}
+function holding(g:Player) {
+  return g.isGK && (g.gkAnimState==="catch" || g.gkAnimState==="hold");
+}
+
+// One positioning controller owns goalkeeper targets, including when the
+// outfield AI is between decisions. Extension is shared by collisions and pose.
+function positionKeeper(st:State,g:Player,dt:number) {
+  const b=st.ball, sign=g.team, depth=P.pitchHalfW-sign*b.pos.x;
+  const skill=g.cardMods?.gkDecision??1;
+  const own=b.owner===g.idx;
+  const incoming=b.free && b.vel.x*sign>1 && b.lastTouchTeam!==sign;
+  const near=depth<24 && Math.abs(b.pos.y)<23;
+  const hasBall=b.owner!==null && st.pl[b.owner].team===sign;
+  const k=g.keeper??{lean:0,lift:0,low:0};
+  let lean=0,lift=0,low=0;
+  if (own) {
+    if (holding(g)) {
+      g.tgt={...g.pos};
+      g.act="carry";
+    }
+  } else {
+    // Cut the shooting angle by moving along the ball-to-goal line.
+    const step=hasBall?clamp(depth*.09,2,7):clamp(depth*.11,1,4.8);
+    g.tgt=v(sign*(P.pitchHalfW-step),clamp(b.pos.y*step/Math.max(step,depth),-3.2,3.2));
+    g.act="move";
+    if (near && incoming && (b.shot || b.lastKickType==="LONG")) {
+      const reaction=.19/skill;
+      const flight={...b,pos:{...b.pos},vel:{...b.vel}};
+      let eta=0;
+      while (eta<1.15 && (g.pos.x-flight.pos.x)*sign>.32 && flight.vel.x*sign>1) {
+        advanceFlight(flight,1/60,false);
+        eta+=1/60;
+      }
+      if (pitchAge(st)>=reaction && (g.pos.x-flight.pos.x)*sign<.65 && Math.abs(flight.pos.y)<6) {
+        const lateral=flight.pos.y-g.pos.y;
+        g.tgt=v(g.pos.x,clamp(flight.pos.y,-4.5,4.5));
+        if (eta<.32) {
+          lean=clamp(lateral/1.35,-1,1);
+          lift=clamp((flight.z-1.1)/1.2,0,1);
+          low=clamp((.95-flight.z)/.95,0,1);
+        }
+      }
+    } else if(b.free && !b.shot && inBox(sign,b.pos) && vdist(g.pos,b.pos)<7 &&
+              (vlen(b.vel)<7 || b.intendedReceiverIdx===g.idx) && b.gkPunchedT<=0) {
+      const aim=vadd(b.pos,vscl(b.vel,.22));
+      g.tgt=v(sign*clamp(sign*aim.x,P.pitchHalfW-12,P.pitchHalfW-.45),clamp(aim.y,-13,13));
+    }
+    if (g.gkAnimState==="punch" && g.gkAnimTimer>0) g.tgt={...g.pos};
+  }
+  const recovering=(g.gkAnimState==="catch"||g.gkAnimState==="punch")&&g.gkAnimTimer>0;
+  const rate=recovering?(g.gkAnimTimer>.25?0:dt*5):dt*4.8*skill;
+  const approach=(value:number,target:number)=>value+clamp(target-value,-rate,rate);
+  g.keeper={lean:approach(k.lean,lean),lift:approach(k.lift,lift),low:approach(k.low,low)};
+}
+
+function keeperContact(st:State,previousZ:number) {
+  const b=st.ball;
+  if(!PExt.gkSaveEnabled||!b.free||b.gkPunchedT>0||!b.pos.x)return;
+  const side=Math.sign(b.pos.x);
+  if (!inBox(side,b.pos)||b.lastTouchTeam===side||b.vel.x*side<=0)return;
+  const idx=findGK(st,side);
+  if(idx<0||st.scenarioActiveIdxs&&!st.scenarioActiveIdxs.has(idx))return;
+  const g=st.pl[idx], pose=g.keeper??{lean:0,lift:0,low:0};
+  // Test the swept segment at the keeper's hand plane. Never enlarge reach
+  // based on shooting distance or retry a failed random save every frame.
+  const plane=g.pos.x-side*.32;
+  const passed=(b.prevPos.x-plane)*side;
+  if(passed>0 || (b.pos.x-plane)*side<0)return;
+  const t=clamp((plane-b.prevPos.x)/(b.pos.x-b.prevPos.x||1),0,1);
+  const contact=vlerp(b.prevPos,b.pos,t),z=previousZ+(b.z-previousZ)*t;
+  const dy=contact.y-g.pos.y, offset=dy-pose.lean*.72;
+  const reach=.52+.43*Math.abs(pose.lean)+.18*pose.low;
+  const top=1.79+.74*pose.lift-.58*pose.low-.36*Math.abs(pose.lean);
+  const key=g.isBlue?'blue':'red';
+  const isShot=b.shot;
+  if(isShot)st.stats.gkSaveAttempts[key]++;
+  if(Math.abs(offset)>reach||z>top)return;
+  const speed=vlen(b.vel), skill=g.cardMods?.gkSaveBase??1;
+  const difficulty=speed*.029+Math.abs(offset)*.24+Math.abs(pose.lean)*.23+
+    (b.recentBounceT<.22?.19:0)+Math.abs(z-.9)*.11;
+  const secure=difficulty<=.79*skill;
+  if(isShot){
+    st.stats.gkSaves[key]++;
+    if(st.stats.playerStats[idx])st.stats.playerStats[idx].saves++;
+    logSave(st,g);
+  }
+  g.tgt={...g.pos};
+  g.vel=vscl(g.vel,.38);
+  g.face=v(-side,0);
+  b.intendedReceiverIdx=null;
+  if(secure){
+    give(b,idx,st.pl,st,"gkCatch");
+    g.act="carry";g.gkAnimState="catch";g.gkAnimTimer=.55;g.gkPunchDir=null;
+    b.pos=contact;b.z=z;b.cooldown=0;
+  }else{
+    const toward=Math.sign(dy)||Math.sign(b.vel.y)||1;
+    const dir=vnorm(v(-side*.74,toward*(.68+Math.abs(offset))));
+    b.pos=contact;b.z=z;
+    b.vel=vscl(dir,clamp(speed*.44,2.5,14));
+    b.vz=clamp(1.2+speed*.055-z*.7,.3,3);
+    b.lob=b.spinX=b.spinY=0;
+    b.shot=b.kickActive=false;b.kickKind=null;
+    b.cooldown=.075;b.gkPunchedT=.32;b.lastTouchTeam=side;
+    g.gkAnimState="punch";g.gkAnimTimer=.42;g.gkPunchDir=dir;
+  }
+  emitLog(st,{time:st.time,team:side,playerNum:g.num,playerRole:"GK",action:"save",
+    detail:(g.cardName||"GK")+(secure?" がキャッチ":" が横へ弾いた"),success:true,excitement:2});
+}
+
+// The prediction and the live simulation integrate identical drag, spin,
+// gravity and bounce. Only actual bounces draw random lateral scatter.
+function receptionPath(b:Ball) {
+  const flight={...b,pos:{...b.pos},vel:{...b.vel}};
+  const points:{pos:V;time:number}[]=[];
+  for(let i=1;i<=180;i++){
+    advanceFlight(flight,1/60,false);
+    const {pos,z,vz}=flight;
+    if(Math.abs(pos.x)>P.pitchHalfW || Math.abs(pos.y)>P.pitchHalfH)break;
+    const stopped=vlen(flight.vel)<.1;
+    if(i/60>=b.cooldown&&z<1.5&&!(vz>1&&z+vz*vz/19.62>1.5)){
+      if(i%3===0||stopped)points.push({pos,time:i/60});
+      if(stopped&&z===0)break;
     }
   }
   return points;
@@ -4703,6 +4862,7 @@ export function update(st: State, dt: number) {
   // ★ v8.7.4: Counter-press timer decrement
   if (st.turnoverT > 0) {
     st.turnoverT = Math.max(0, st.turnoverT - dt);
+    if (!st.turnoverT) st.turnoverTeam=0;
   }
   
   // ★ v9.10.0: Update possession push level
@@ -4902,130 +5062,29 @@ export function update(st: State, dt: number) {
       st.aiDecisionDt = dt + (p.dt < 0 ? -p.dt : 0);
       p.dt = PExt.decisionInterval;  // Fixed physics-time interval (0.25s)
       if (b.owner === i) {
-        decideHasBall(st, i);
+        // The tactical clock cannot skip the first touch on a newly won ball.
+        const control=p.footParams.ballControl/10;
+        if(!p.isGK && b.holdT<.28-.14*control){
+          p.act="move";p.tgt=vadd(p.pos,vscl(p.vel,.18));
+          p.dt=.28-.14*control-b.holdT;
+        }else decideHasBall(st, i);
       } else {
         decideNoBall(st, i);
       }
     }
   }
   
+  for(const g of st.pl)if(g.isGK && (!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(g.idx))){
+    if(g.gkAnimState==="punch" && g.gkAnimTimer<=0)g.gkAnimState="none";
+    positionKeeper(st,g,dt);
+  }
   // B. Ball physics
   if (b.free) {
     // v8.8.3: Store previous position for line-segment collision detection
     b.prevPos = { ...b.pos };
     
-    // Free ball movement
-    b.pos = vadd(b.pos, vscl(b.vel, dt));
-    
-    // ★ v11.4.0: Apply spin curve to ball trajectory (Magnus effect)
-    // Side spin (spinX): lateral deflection - ball curves away from kicking foot
-    // Back spin (spinY < 0): Magnus lift - ball floats and extends in air
-    // Top spin (spinY > 0): Magnus dip - ball dips faster
-    const speed = vlen(b.vel);
-    if (speed > 0.5) {
-      // --- Side spin (spinX): lateral curve ---
-      if (Math.abs(b.spinX) > 0.05) {
-        const perpX = -b.vel.y / speed;
-        const perpY = b.vel.x / speed;
-        const magnusFactor = b.z > 0.3 ? 0.030 : 0.018; // More curve in air
-        const curveMag = b.spinX * speed * magnusFactor * dt;
-        b.vel.x += perpX * curveMag;
-        b.vel.y += perpY * curveMag;
-      }
-      // --- Back/top spin (spinY): vertical Magnus effect ---
-      // Backspin (spinY < 0): reduces gravity effect => ball floats/extends
-      // Topspin (spinY > 0): adds to gravity effect => ball dips faster
-      if (Math.abs(b.spinY) > 0.05 && b.z > 0) {
-        // Magnus vertical force: proportional to spin and speed
-        // Backspin on a kicked ball creates upward lift (like a slice in golf)
-        const vertMagnusFactor = 0.018; // Tuned for football
-        const vertForce = -b.spinY * speed * vertMagnusFactor; // negative spinY = upward force
-        b.vz += vertForce * dt;
-      }
-    }
-    
-    // ★ v9.4.0: Z-axis physics (gravity, bounce)
-    if (b.z > 0 || b.vz > 0) {
-      b.z += b.vz * dt;
-      b.vz -= 9.81 * dt; // Gravity
-      
-      // Ground bounce
-      if (b.z <= 0 && b.vz < 0) {
-        b.z = 0;
-        // ★ v11.24.0: Track recent bounce time for GK catch difficulty
-        b.recentBounceT = 0;  // Just bounced
-        // ★ v11.15.0: Backspin reduces bounce and forward speed (realistic ball behavior)
-        // Strong backspin: ball nearly stops on landing (like a slice shot)
-        // Mild backspin: reduced bounce
-        // No spin: normal bounce
-        let bounceFactor: number;
-        let groundFriction: number;
-        if (b.spinY < -1.5) {
-          bounceFactor = 0.10; // Very strong backspin: ball dies on landing
-          groundFriction = 0.50; // Significant forward speed loss
-        } else if (b.spinY < -0.5) {
-          bounceFactor = 0.20; // Moderate backspin: low bounce
-          groundFriction = 0.70;
-        } else if (b.spinY > 0.5) {
-          bounceFactor = 0.55; // Topspin: higher bounce
-          groundFriction = 1.05; // Slight speed increase on bounce (topspin)
-        } else {
-          bounceFactor = 0.40; // Normal bounce
-          groundFriction = 0.90;
-        }
-        b.vz = -b.vz * bounceFactor;
-        b.vel = vscl(b.vel, groundFriction);
-        
-        // ★ v9.15.0: Lofted ball bounce adds lateral deviation (unpredictable bounce)
-        if (b.lob > 0.2) {
-          const bounceDeviation = b.lob * 0.8; // More lob = more deviation
-          b.vel.x += rng(-bounceDeviation, bounceDeviation);
-          b.vel.y += rng(-bounceDeviation, bounceDeviation);
-        }
-        
-        // Small bounces just stop
-        if (Math.abs(b.vz) < 0.3) {
-          b.vz = 0;
-          b.z = 0;
-        }
-      }
-    }
-    
-    // ★ v11.24.0: Update recent bounce timer and GK punch cooldown
-    if (b.recentBounceT < Infinity) b.recentBounceT += dt;
-    if (b.gkPunchedT > 0) b.gkPunchedT = Math.max(0, b.gkPunchedT - dt);
-    
-    // ★ v9.4.0: Spin decay over time
-    if (Math.abs(b.spinX) > 0.01 || Math.abs(b.spinY) > 0.01) {
-      const decay = Math.exp(-b.spinDecay * dt);
-      b.spinX *= decay;
-      b.spinY *= decay;
-    }
-    
-    // ★ v9.8.0: Realistic grass friction
-    // Real grass: 14m/s ball travels ~15m before stopping (fric=0.985)
-    // Previous 0.92 was catastrophically high - ball only traveled 2.9m
-    // Airborne: 0.998 (minimal air resistance), Lob: 0.99, Ground: 0.985
-    const fric = b.z > 0.3 ? 0.998 : (b.lob > 0 ? 0.99 : 0.985);
-    b.vel = vscl(b.vel, Math.pow(fric, dt * 60));
-    
-    // Lob decay
-    if (b.lob > 0) {
-      b.lob = Math.max(0, b.lob - dt * 1.5);
-    }
-    
-    // Dead ball
-    // ★ v11.36.0: Use Math.max(0.5, dt*1.5) to prevent immediate reset in VFAST mode
-    // In VFAST, dt=0.90s/frame, so b.dead=0.90>0.5 would reset velocity in same frame as kick
-    if (vlen(b.vel) < 0.1) {
-      b.dead += dt;
-      if (b.dead > Math.max(0.5, dt * 1.5)) {
-        b.vel = v(0, 0);
-      }
-    } else {
-      b.dead = 0;
-    }
-    
+    const previousZ=b.z;
+    advanceFlight(b,dt,true);
     // Cooldown
     if (b.cooldown > 0) {
       b.cooldown -= dt;
@@ -5091,8 +5150,8 @@ export function update(st: State, dt: number) {
             const deflectDir = vnorm(vadd(reflectDir, scatter));
             const deflectSpd = ballSpd * rng(0.3, 0.65); // Loses 35-70% speed on block
             b.vel = vscl(deflectDir, deflectSpd);
-            b.pos = vadd(dp.pos, vscl(normal, 0.8)); // Push ball away from body
-            b.z = Math.max(0, b.z * 0.5);
+            b.kickActive=false;
+            b.intendedReceiverIdx=null;
             b.vz = Math.max(0, b.vz * 0.3);
             b.shot = false; // No longer a shot after deflection
             b.cooldown = 0.2;
@@ -5120,13 +5179,14 @@ export function update(st: State, dt: number) {
     // ★ v8.9.0: Use foot distance for interception (closer foot counts)
     // ★ v9.4.0: Airborne balls (z > 1.5m) cannot be intercepted on the ground
     // ★ v11.32.1: Shot balls are handled by GK save logic only (not interception)
+    keeperContact(st,previousZ);
     // A shot that has rolled to walking pace is a loose ball again.
     if (b.shot && b.z === 0 && b.vz === 0 && vlen(b.vel)<1.5) {
       b.shot=false;
       b.kickActive=false;
       b.intendedReceiverIdx=null;
     }
-    const canIntercept = b.z < 1.5 && !b.shot; // Ball must be below head height and not a shot
+    const canIntercept = b.free && b.z < 1.5 && !b.shot && Math.abs(b.pos.x)<P.pitchHalfW+BALL_R; // Ball must be below head height and not a shot
     if (b.cooldown <= 0 && canIntercept) {
       let closestIdx = -1;
       let minD = Infinity;
@@ -5136,6 +5196,7 @@ export function update(st: State, dt: number) {
         if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(i)) continue;
         const p = st.pl[i];
         // ★ v10.2.0: Per-player intercept radius
+        if(p.isGK && (b.gkPunchedT>0 || b.z>.55))continue;
         const pInterceptR = PExt.interceptRadius * (p.cardMods?.interceptRadius ?? 1.0);
         // v8.9.0: Use foot distance if available, fallback to body distance
         const dBody = vdist(p.pos, b.pos);
@@ -5227,16 +5288,16 @@ export function update(st: State, dt: number) {
             const toBall = vnorm(vsub(b.pos, interceptor.pos));
             trapFoot.animOffset = vscl(toBall, 0.20);
           }
-          // Ball escapes in a random direction, distance proportional to difficulty
-          const bounceDir = vnorm(v(rng(-1, 1), rng(-1, 1)));
-          const bounceDist = 0.5 + trapDifficulty * 2.0; // 0.5-2.1m bounce
+          // A poor touch deflects at the point of contact. Preserve tangential
+          // velocity rather than respawning the ball across the receiver.
+          const normal = vnorm(vsub(b.pos,interceptor.pos));
+          const reflected = vsub(b.vel,vscl(normal,1.4*Math.min(0,vdot(b.vel,normal))));
+          const bounceDir = vnorm(vadd(reflected,v(rng(-.9,.9),rng(-.9,.9))));
           const bounceSpeed = 2.0 + ballSpeed * 0.15; // Faster ball = faster bounce
           
           // Don't give the ball - let it bounce free
           b.vel = vscl(bounceDir, bounceSpeed);
-          b.pos = vadd(interceptor.pos, vscl(bounceDir, 0.3));
-          b.z = isLobbed ? 0.2 : 0; // Small bounce if was lofted
-          b.vz = isLobbed ? 1.5 : 0;
+          b.vz = isLobbed ? clamp(-b.vz*.25,-1.5,1.5) : 0;
           b.cooldown = 0.1; // Brief cooldown so same player can recover
           b.lastTouchTeam = interceptor.team;
           b.free = true;
@@ -5271,185 +5332,6 @@ export function update(st: State, dt: number) {
       }
     }
     
-    // v8.8.3: GK save with line-segment detection
-    // ★ v11.20.0: Catch vs Punch logic based on ball speed and reach difficulty
-    // ★ v11.22.0: Also intercept non-shot balls (e.g., goal kick long feeds) near GK's penalty area
-    const isNearOppGoal = b.free && b.lastKickType === "LONG" && !b.shot &&
-      Math.abs(b.pos.x) > PExt.pitchHalfW - PExt.penAreaW - 5.0 && b.z < 2.0;
-    if (PExt.gkSaveEnabled && (b.shot || isNearOppGoal) && b.gkPunchedT <= 0) {
-      // ★ v11.24.0: Skip if GK just punched this ball (prevent punch loop)
-      const defTeam = b.lastTouchTeam === -1 ? 1 : -1;
-      const gkIdx = findGK(st, defTeam);
-      if (gkIdx !== -1) {
-        const gk = st.pl[gkIdx];
-        // Check if shot trajectory (prevPos -> pos) crosses GK radius
-        const distToGK = distSegmentToPoint(b.prevPos, b.pos, gk.pos);
-        const directDist = vdist(b.pos, gk.pos);
-        const ballSpd = vlen(b.vel);
-        // ★ v11.32.0: For slow shots (<10 m/s), use wider save radius (GK can reach further)
-        // ★ v11.33.0: Also scale by shooter distance (farther = GK has more time to position)
-        // ★ v11.33.0: Use shotOriginDist (recorded at kick time) for stable distance-based save radius
-        const shotDistForRadius = b.shotOriginDist > 0 ? b.shotOriginDist : (vdist(b.pos, v(defTeam * PExt.pitchHalfW, 0)) + 6.0);
-        // Distance bonus: 12m=1.0x, 16.5m=3.4x, 22m=5.7x, 27m=8.0x
-        const distRadiusBonus = 1.0 + Math.max(0, (shotDistForRadius - 12.0) / 15.0) * 7.0;
-        const baseRadius = PExt.gkSaveRadius * distRadiusBonus;
-        const effectiveSaveRadius = ballSpd < 10.0 ? baseRadius * 1.8 :
-                                     ballSpd < 15.0 ? baseRadius * 1.4 :
-                                     baseRadius;
-        const canSave = distToGK < effectiveSaveRadius || (directDist < effectiveSaveRadius && ballSpd < 12.0);
-        if (canSave) {
-          const gc = v(defTeam * PExt.pitchHalfW, 0);
-          const toGoal = vsub(gc, b.pos);
-          const toBall = vsub(b.pos, gk.pos);
-          const angle = vang(toGoal, toBall);
-          const angleBonus = (1 - angle / 180) * PExt.gkSaveAngleBonus;
-          const gkSaveMod = gk.cardMods?.gkSaveBase ?? 1.0;
-          // ★ v11.33.0: Distance-based save chance
-          // Closer shots are harder to save (less reaction time)
-          // Farther shots are easier to save (more reaction time, GK can position better)
-          // gkSaveBase scales with distance (quadratic): 12m=base, 16.5m=+0.07, 22m=+0.36, 27m=+0.80
-          // Use shotOriginDist for stable distance-based save chance
-          const shotDistForSave = b.shotOriginDist > 0 ? b.shotOriginDist : (vdist(b.pos, gc) + 6.0);
-          const distRatio = Math.max(0, (shotDistForSave - 12.0) / 15.0);
-          const distBonus = distRatio * distRatio * 0.80;
-          const saveChance = Math.min(0.95, (PExt.gkSaveBase * gkSaveMod) + angleBonus + distBonus);
-          
-          const gkTeam = defTeam === -1 ? 'blue' : 'red';
-          st.stats.gkSaveAttempts[gkTeam]++;
-          
-          if (Math.random() < saveChance) {
-            st.stats.gkSaves[gkTeam]++;
-            if (st.stats.playerStats[gk.idx]) st.stats.playerStats[gk.idx].saves++;
-            logSave(st, gk);
-            
-            // ★ v11.24.0: Realistic catch vs punch decision
-            // ----------------------------------------------------------------
-            // catchChance = base * speedFactor * bounceFactor * spinFactor
-            // If catchChance >= 0.90 (adjusted by GK skill) => CATCH
-            // If catchChance >= 0.50 => PUNCH (far, controlled)
-            // If catchChance < 0.50  => PUNCH (weak, may be loose)
-            // ----------------------------------------------------------------
-            const gkSaveSkill = gk.cardMods?.gkSaveBase ?? 1.0;  // 0.85 - 1.25
-            
-            // Speed factor: slow balls are easy to catch, fast balls are not
-            // < 5 m/s: 1.0 (easy catch), 10 m/s: 0.80, 15 m/s: 0.55, 20+ m/s: 0.20
-            const speedFactor = ballSpd < 5.0  ? 1.0 :
-                                 ballSpd < 10.0 ? 1.0 - (ballSpd - 5.0) * 0.04 :   // 5-10: 1.0->0.80
-                                 ballSpd < 15.0 ? 0.80 - (ballSpd - 10.0) * 0.05 : // 10-15: 0.80->0.55
-                                 ballSpd < 20.0 ? 0.55 - (ballSpd - 15.0) * 0.07 : // 15-20: 0.55->0.20
-                                 0.20;                                                // 20+: 0.20 (punch only)
-            
-            // Bounce factor: ball that just bounced is hard to catch (unpredictable)
-            // ★ v12.0.0: recentBounceT is in physics-seconds (dt = physDt * PHYS_SCALE = physDt * 10.8)
-            // 4.3 phys-s = 0.4 real-s, 8.6 phys-s = 0.8 real-s, 14.4 phys-s = 1.3 real-s
-            const bounceFactor = b.recentBounceT < 4.3  ? 0.30 :
-                                  b.recentBounceT < 8.6  ? 0.30 + (b.recentBounceT - 4.3) / 4.3 * 0.30 :
-                                  b.recentBounceT < 14.4 ? 0.60 + (b.recentBounceT - 8.6) / 5.8 * 0.40 :
-                                  1.0;
-            
-            // Spin factor: knuckleball (near-zero spin) is unpredictable
-            // Low spin = ball moves erratically, hard to catch
-            const totalSpin = Math.abs(b.spinX) + Math.abs(b.spinY);
-            const spinFactor = totalSpin < 0.15 ? 0.60 :  // Near-zero spin: knuckleball effect
-                               totalSpin < 0.5  ? 0.60 + (totalSpin - 0.15) / 0.35 * 0.40 :
-                               1.0;
-            
-            // Reach factor: ball at edge of reach is harder to catch
-            const reachFactor = directDist < PExt.gkSaveRadius * 0.5 ? 1.0 :
-                                 directDist < PExt.gkSaveRadius * 1.0 ? 1.0 - (directDist - PExt.gkSaveRadius * 0.5) / (PExt.gkSaveRadius * 0.5) * 0.3 :
-                                 0.70;
-            
-            // Combined catch probability
-            const baseCatch = 0.85;  // Base catch chance when conditions are ideal
-            const catchChance = baseCatch * speedFactor * bounceFactor * spinFactor * reachFactor;
-            
-            // ★ v11.24.0: Probabilistic catch decision
-            // doCatch = Math.random() < catchChance * gkSaveSkill
-            // Slow ball (5m/s): avg=85%, elite=100%
-            // Medium ball (12m/s): avg=60%, elite=74%
-            // Fast ball (18m/s): avg=29%, elite=36% (usually punch)
-            // Just bounced: avg=26% (usually punch)
-            // Knuckleball: avg=51% (50/50)
-            const doCatch = Math.random() < Math.min(1.0, catchChance * gkSaveSkill);
-            
-            if (doCatch) {
-              // ★ v11.24.0: CATCH - GK securely holds the ball
-              give(b, gkIdx, st.pl, st, "gkCatch");
-              b.cooldown = PExt.gkHoldCooldown;
-              b.gkPunchedT = 0;  // Reset punch timer
-              // Set GK catch animation
-              gk.gkAnimState = "catch";
-              gk.gkAnimTimer = 0.5;
-              gk.gkPunchDir = null;
-              const gkNameC = gk.cardName || `GK#${gk.num}`;
-              const catchQuality = catchChance > 0.95 ? '楽々とキャッチ！' :
-                                   catchChance > 0.80 ? 'キャッチ！落ち着いてパスを探す' :
-                                   'ギリギリキャッチ！';
-              emitLog(st, {
-                time: st.time, team: gk.team, playerNum: gk.num, playerRole: "GK",
-                action: "save",
-                detail: `${gkNameC} ${catchQuality}`,
-                success: true, excitement: catchChance > 0.95 ? 1 : 2,
-              });
-            } else {
-              // ★ v11.24.0: PUNCH - GK punches ball away
-              // Punch quality depends on catchChance (how close to catchable it was)
-              // catchChance >= 0.50: controlled punch far away
-              // catchChance < 0.50: desperate punch, may be weak/loose
-              const isControlledPunch = catchChance >= 0.50;
-              const toBallDir = vnorm(vsub(b.pos, gk.pos));
-              // Punch direction: deflect wide/safe, away from goal center
-              const punchAccuracy = gkSaveSkill * (isControlledPunch ? 0.7 + Math.random() * 0.3 : 0.2 + Math.random() * 0.4);
-              // ★ v11.34.0: Lower threshold so GK punches wide when ball is off-center (>1.5m)
-              const safeDir = Math.abs(b.pos.y) > 1.5 ? Math.sign(b.pos.y) : (Math.random() < 0.5 ? 1 : -1);
-              // ★ v11.33.0: Force punch direction away from goal (defTeam * x < 0)
-              // defTeam=1 means red team defends (goal at x=+52.5), punch must go x < 0
-              // defTeam=-1 means blue team defends (goal at x=-52.5), punch must go x > 0
-              // ★ v11.35.0: Improved punch direction - always deflect wide and away from goal
-              // Controlled punch: accurate deflection to safe zone
-              // Desperate punch: still goes away from goal and to the side (not back toward goal)
-              const punchDirRaw = punchAccuracy > 0.8
-                ? v(toBallDir.x * 0.3 + (Math.random() - 0.5) * 0.3, safeDir * 0.9 + (Math.random() - 0.5) * 0.3)
-                : v(-defTeam * (0.4 + Math.random() * 0.4), safeDir * 0.6 + (Math.random() - 0.5) * 0.4);
-              // Ensure punch goes away from goal (not toward it)
-              // defTeam=1: goal at x=+52.5, punch must go x<0 (away from goal)
-              // defTeam=-1: goal at x=-52.5, punch must go x>0 (away from goal)
-              if (punchDirRaw.x * defTeam > 0) {
-                punchDirRaw.x = -Math.abs(punchDirRaw.x) * defTeam; // Flip away from goal
-              }
-              const punchDir = vnorm(punchDirRaw);
-              // Punch speed: controlled punch goes far, desperate punch may be weak
-              // ★ v11.35.0: Raised minimum punch speed to prevent ball from stopping near attacker
-              const punchSpd = isControlledPunch
-                ? PExt.shotSpeed * (0.50 + Math.random() * 0.25)  // 50-75% of shot speed = far punch
-                : PExt.shotSpeed * (0.30 + Math.random() * 0.20); // 30-50% = weak punch (still goes far)
-              b.vel = vscl(punchDir, punchSpd);
-              b.shot = false;
-              // ★ v12.0.0: Cooldown is now speed-independent (all modes have same dt)
-              b.cooldown = PExt.gkHoldCooldown * 2.0;  // 1.2s cooldown
-              b.gkPunchedT = 21.6;  // 21.6 physics-seconds = 1.5 real seconds before GK can save again
-              b.lastTouchTeam = gk.team;
-              // Set GK punch animation
-              gk.gkAnimState = "punch";
-              gk.gkAnimTimer = 0.4;
-              gk.gkPunchDir = { ...punchDir };
-              const gkNameP = gk.cardName || `GK#${gk.num}`;
-              const punchLog = isControlledPunch
-                ? (punchSpd > PExt.shotSpeed * 0.4 ? `${gkNameP} パンチングで強く弾き返す！` : `${gkNameP} パンチングで弾き返す`)
-                : (punchSpd > PExt.shotSpeed * 0.2 ? `${gkNameP} なんとかパンチング！ルーズボールになるか？` : `${gkNameP} 弱いパンチング…ピンチ続く！`);
-              emitLog(st, {
-                time: st.time, team: gk.team, playerNum: gk.num, playerRole: "GK",
-                action: "save",
-                detail: punchLog,
-                success: true, excitement: isControlledPunch ? 2 : 3,
-              });
-            }
-          }
-        }
-      }
-    }
-    
-    // 1) Touchline out => throw-in
     if (PExt.outEnabled && Math.abs(b.pos.y) >= PExt.pitchHalfH) {
       // ★ 修正: throwInInset を適用し、境界線ぴったりに配置されることによる即時アウト判定を防ぐ
       const outY = Math.sign(b.pos.y) * (PExt.pitchHalfH - PExt.throwInInset);
@@ -5469,9 +5351,15 @@ export function update(st: State, dt: number) {
     }
 
     // 2) Goal-line out (not a goal) => corner or goal kick
-    if (PExt.outEnabled && Math.abs(b.pos.x) >= PExt.pitchHalfW && Math.abs(b.pos.y) > PExt.goalHalfH) {
+    // Interpolate the crossing, instead of testing the ball at the back of the net.
+    const crossed=Math.abs(b.pos.x)>=P.pitchHalfW+BALL_R;
+    const fraction=crossed?clamp((Math.sign(b.pos.x)*(P.pitchHalfW+BALL_R)-b.prevPos.x)/(b.pos.x-b.prevPos.x||1),0,1):1;
+    const crossing=vlerp(b.prevPos,b.pos,fraction);
+    crossing.x=b.pos.x;
+    const g=checkGoal(crossing,previousZ+(b.z-previousZ)*fraction);
+    if (PExt.outEnabled && crossed && !g) {
       const goalSide = Math.sign(b.pos.x);
-      const outYSide = Math.sign(b.pos.y); // 出たY方向の符号を保持
+      const outYSide = Math.sign(b.pos.y)||1; // 出たY方向の符号を保持
       const defendingTeam = goalSide;
       const last = b.lastTouchTeam;
 
@@ -5500,7 +5388,6 @@ export function update(st: State, dt: number) {
     }
     
     // 3) Goal check
-    const g = checkGoal(b.pos);
     if (g !== 0) {
       // Own goal detection
       const goalSide = Math.sign(b.pos.x);
@@ -5516,11 +5403,7 @@ export function update(st: State, dt: number) {
       // In 1st half: team=-1 (Blue) attacks right, team=1 (Red) attacks left
       // In 2nd half: teams are swapped
       // The scoring team is the one whose lastKicker scored
-      if (b.lastKickerIdx >= 0 && b.lastKickerIdx < st.pl.length) {
-        const scorerTeam = st.pl[b.lastKickerIdx].team;
-        if (scorerTeam === -1) st.scoreBlue++;
-        else st.scoreRed++;
-      }
+      if (st.pl.find(p=>p.team===-g)?.isBlue) st.scoreBlue++; else st.scoreRed++;
       st.flash = 1.0;
       st.flashTxt = "GOAL!";
       // ★ v9.9.0: Log goal
@@ -5591,7 +5474,13 @@ export function update(st: State, dt: number) {
       // During idle/move (just received ball), ball stays at foot.
       const isDribbling = owner.act === "dribble" || owner.act === "carry";
       
-      if (isDribbling) {
+      if (holding(owner)) {
+        const chest=vadd(owner.pos,vscl(owner.face,.33));
+        const blend=1-Math.exp(-dt*13);
+        b.pos=vlerp(b.pos,chest,blend);
+        b.z+=(1.07-.66*(owner.keeper?.low??0)-b.z)*blend;
+        b.vel=v(0,0); b.vz=0;
+      } else if (isDribbling) {
         // Advance touch cycle oscillator
         owner.dribbleTouchPhase += PExt.dribbleTouchCycleSpeed * dt;
         if (owner.dribbleTouchPhase > Math.PI * 2) owner.dribbleTouchPhase -= Math.PI * 2;
@@ -5609,7 +5498,8 @@ export function update(st: State, dt: number) {
         const usedFoot = owner.footParams.dominantFoot === "R" ? owner.rightFoot : owner.leftFoot;
         const footPos = usedFoot.pos;
         const pushDir = vnorm(owner.face);
-        b.pos = vadd(footPos, vscl(pushDir, pushDist));
+        const touch=vadd(footPos,vscl(pushDir,pushDist*clamp01(vlen(owner.vel)/4)));
+        b.pos=vmove(b.pos,touch,(vlen(owner.vel)+4.5)*dt);
         
         // ★ v8.9.1: Animate dribbling foot (swing forward during touch)
         const footSwing = touchT * PExt.dribbleTouchFootSwing;
@@ -5628,7 +5518,7 @@ export function update(st: State, dt: number) {
       } else {
         // Not dribbling: ball at dominant foot position
         const usedFoot = owner.footParams.dominantFoot === "R" ? owner.rightFoot : owner.leftFoot;
-        b.pos = { ...usedFoot.pos };
+        b.pos=vmove(b.pos,usedFoot.pos,(vlen(owner.vel)+5)*dt);
         owner.dribbleTouchPhase = 0;
         // Reset foot animation
         owner.leftFoot.animOffset = v(0, 0);
@@ -5638,10 +5528,14 @@ export function update(st: State, dt: number) {
       }
       
       // ★ v8.7.1: Track hold time for safety valve
+      if(!holding(owner)){
+        b.z=Math.max(0,b.z-8*dt);
+        b.vel={...owner.vel};
+      }
       b.holdT += dt;
       
       // ★ v8.8.6: Goal detection during possession (enables dribble goals)
-      const g = checkGoal(b.pos);
+      const g = checkGoal(b.pos,b.z);
       if (g !== 0) {
         // Own goal detection
         const goalSide = Math.sign(b.pos.x);
@@ -5655,11 +5549,7 @@ export function update(st: State, dt: number) {
         if (g === -1) st.sR++;
         else st.sL++;
         // ★ v9.22.0: Track team-based scores for dribble goals
-        if (b.owner !== null) {
-          const scorerTeam = st.pl[b.owner].team;
-          if (scorerTeam === -1) st.scoreBlue++;
-          else st.scoreRed++;
-        }
+        if (st.pl.find(p=>p.team===-g)?.isBlue) st.scoreBlue++; else st.scoreRed++;
         st.flash = 1.0;
         st.flashTxt = "GOAL!";
         // ★ v9.9.0: Log goal (dribble goal)
@@ -5727,15 +5617,6 @@ export function update(st: State, dt: number) {
     }
   }
   
-  // ★ v8.7.4: Decrement turnover timer
-  if (st.turnoverT > 0) {
-    st.turnoverT -= dt;
-    if (st.turnoverT < 0) {
-      st.turnoverT = 0;
-      st.turnoverTeam = 0;
-    }
-  }
-  
   // ★ v11.36.0: Freeze detection - if ball is stopped and unclaimed for too long, give to nearest player
   // This prevents VFAST freeze where large dt causes players to overshoot stopped balls
   // Only applies during active play (not during set pieces or kickoff)
@@ -5768,10 +5649,10 @@ export function update(st: State, dt: number) {
   for (const p of st.pl) {
     // ★ v11.32.0: Skip non-active players in scenario mode
     if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(p.idx)) continue;
-    const meet = tracking?.get(p.idx);
+    const meet = p.isGK?p.tgt:tracking?.get(p.idx);
     if (meet) {
       p.tgt = meet;
-      p.act = "move";
+      if(!p.isGK)p.act = "move";
     }
     const desired = vsub(p.tgt, p.pos);
     const dist = vlen(desired);
@@ -5780,8 +5661,10 @@ export function update(st: State, dt: number) {
     const moveMod = p.cardMods?.moveSpeed ?? 1.0;
     const dribMod = p.cardMods?.dribbleSpeed ?? 1.0;
     let maxSpeed = P.moveSpeed * moveMod;
+    if(p.isGK)maxSpeed=Math.min(maxSpeed,6.4);
     if (p.act === "dribble") maxSpeed = P.dribbleSpeed * dribMod;
     if (p.act === "carry") maxSpeed = P.dribbleSpeed * dribMod * 1.2;
+    if(p.idx===b.owner && !p.isGK && b.holdT<1.05 && dist<2.5)maxSpeed=Math.min(3.4,maxSpeed);
     
     // 1) Short-term stamina update
     const sprintThreshold = maxSpeed * 0.85;
@@ -5834,7 +5717,7 @@ export function update(st: State, dt: number) {
         // At sprint speed, shed sideways momentum before the body
         // crosses the passing lane, even if the meeting point is farther upfield.
         const ballSpeed = vlen(b.vel);
-        if (ballSpeed > 1 && b.z < .5) {
+        if (!p.isGK && ballSpeed > 1 && b.z < .5) {
           const normal = vperp(vnorm(b.vel));
           const offset = vdot(vsub(b.pos,p.pos),normal);
           const cross = vdot(p.vel,normal);
@@ -5865,8 +5748,10 @@ export function update(st: State, dt: number) {
     }
     
     // Keep the contact heading through the follow-through, including lateral passes.
-    if (p.strike && (st.time - p.strike.time) * 22.5 < .15) {
+    if (p.strike && (st.time - p.strike.time) * 5400/P.matchDuration < .15) {
       p.face = {...p.strike.direction};
+    } else if(p.isGK) {
+      p.face=b.owner===p.idx || vdist(p.pos,b.pos)<.25 ? v(-p.team,0):vnorm(vsub(b.pos,p.pos));
     } else if (meet && vdist(b.pos,p.pos)>.15) {
       const look = vnorm(vsub(b.pos,p.pos));
       p.face = curSpeed<2 || vdist(b.pos,p.pos)<3 ? look :
