@@ -626,7 +626,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   if (inferredReason === "intercept" && prevOwnerTeam !== 0 && prevOwnerTeam !== newOwnerTeam) {
     const newTeam = newOwnerTeam === -1 ? 'blue' : 'red';
     st.stats.interceptions[newTeam]++;
-    st.stats.tackleSuccess[newTeam]++;
+
     // ★ v10.2.0: Per-player intercept tracking
     if (st.stats.playerStats[idx]) st.stats.playerStats[idx].interceptions++;
     // ★ v9.9.0: Log intercept
@@ -3335,45 +3335,6 @@ export function decideNoBall(st: State, idx: number) {
       const carrierDir = carrierSpeed > 0.1 ? vnorm(carrierVel) : vnorm(vsub(v(-carrier.team * PExt.pitchHalfW, 0), carrier.pos));
       const myGoal = v(me.team * PExt.pitchHalfW, 0);
       
-      // ★ v11.29.0: SHOT BLOCK REACTION - detect opponent winding up for a shot
-      // If carrier is winding up (large kick animation) and I'm close enough, dive into shot lane
-      const carrierKickFoot = carrier.leftFoot && carrier.rightFoot
-        ? (vdist(carrier.leftFoot.pos, b.pos) < vdist(carrier.rightFoot.pos, b.pos) ? carrier.leftFoot : carrier.rightFoot)
-        : null;
-      const isWindingUp = carrierKickFoot !== null &&
-        carrierKickFoot.animType === "kick" &&
-        carrierKickFoot.animTimer > PExt.footKickSwingDuration * 0.5; // Still in early swing
-      const lastShotSpd = (carrier as any)._lastShotSpd ?? 0;
-      const isStrongShot = lastShotSpd > 18.0 || isWindingUp;
-      const distToCarrier = vdist(me.pos, carrier.pos);
-      const oppGoal = v(-me.team * PExt.pitchHalfW, 0);
-      const carrierToOppGoal = vnorm(vsub(oppGoal, carrier.pos));
-      const meToOppGoal = vnorm(vsub(oppGoal, me.pos));
-      // Am I between carrier and goal? (in shot lane)
-      const inShotLane = vdot(vnorm(vsub(me.pos, carrier.pos)), carrierToOppGoal) > 0.4;
-      
-      if (!me.isGK && isStrongShot && distToCarrier < 9.0 && inShotLane) {
-        // Dive into the shot lane - position body between ball and goal
-        const blockReach = me.role === "DEF" ? 2.5 : me.role === "MID" ? 2.0 : 1.5;
-        const shotLanePoint = vadd(carrier.pos, vscl(carrierToOppGoal, blockReach));
-        // Lateral adjustment: cover the most dangerous half of the goal
-        const goalHalfY = oppGoal.y + (me.pos.y > 0 ? -1.5 : 1.5);
-        const blockTarget = v(shotLanePoint.x, shotLanePoint.y * 0.7 + goalHalfY * 0.3);
-        me.act = "move";
-        me.tgt = pitchClamp(blockTarget);
-        me.face = vnorm(vsub(carrier.pos, me.pos));
-        // Trigger tackle/lunge animation on nearest foot
-        const nearFoot = carrier.leftFoot && carrier.rightFoot
-          ? (vdist(me.leftFoot.pos, b.pos) < vdist(me.rightFoot.pos, b.pos) ? me.leftFoot : me.rightFoot)
-          : me.rightFoot;
-        if (nearFoot && nearFoot.animTimer <= 0) {
-          nearFoot.animTimer = PExt.footTackleLungeDuration * 1.2;
-          nearFoot.animType = "tackle";
-          nearFoot.animOffset = vscl(meToOppGoal, PExt.footTackleLungeDist * 1.3);
-        }
-        return;
-      }
-      
       // Calculate ball separation from dribbler
       const ballSep = vdist(b.pos, carrier.pos);
       const isDribblerPushed = ballSep > 0.5;
@@ -3486,6 +3447,7 @@ export function triggerFoul(st: State, fouledIdx: number, foulerIdx: number) {
 }
 
 export function doKickOff(st: State, side?: number) {
+  for(const p of st.pl){p.motion=undefined;p.duelRest=0}
   if (side !== undefined) st.koSide = side;
   
   const ccR = P.centerCircleR;  // Center circle radius (9.15m)
@@ -4487,6 +4449,118 @@ function receptionTargets(st: State) {
   return targets;
 }
 
+// Timed actions use pitch seconds, independent of the tactical decision interval.
+// Replace snapshots rather than mutating them: the renderer buffers past poses.
+function contest(st:State,dt:number){
+  const b=st.ball, owner=b.owner===null?undefined:st.pl[b.owner];
+  const active=st.pl.filter(p=>!p.isGK&&(!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(p.idx)));
+  let closest:Player|undefined, gap=7;
+  for(const p of active){
+    p.duelRest=Math.max(0,(p.duelRest??0)-dt);
+    const m=p.motion;
+    if(m){
+      const expired=m.t+dt>=m.duration;
+      p.motion=expired || (m.kind==="delay") || (m.attack && p!==owner) ? undefined : {...m,t:m.t+dt};
+      if(expired && m.attack && p===owner){
+        const team=p.team===-1?'blue':'red';
+        st.stats.dribbleSuccess[team]++;
+        const stat=st.stats.playerStats[p.idx];if(stat)stat.dribbleSuccess++;
+      }
+    }
+    if(owner && !owner.isGK && p.team!==owner.team){
+      const d=vdist(p.pos,b.pos);
+      if(d<gap){gap=d;closest=p}
+    }
+    if(!p.motion && b.free && b.shot && b.lastTouchTeam!==p.team && !p.duelRest){
+      const to=vsub(p.pos,b.pos),eta=vdot(to,b.vel)/Math.max(1,vdot(b.vel,b.vel));
+      const across=vsub(to,vscl(b.vel,eta));
+      if(eta>0 && eta<.34 && vlen(across)<1.25 && b.z+b.vz*eta-4.9*eta*eta<1.85){
+        p.motion={kind:"block",t:0,duration:.52,dir:vnorm(vscl(b.vel,-1)),side:vdot(across,vperp(b.vel))>0?1:-1};
+        p.duelRest=.65;
+      }
+    }
+  }
+  if(!owner||owner.isGK||!active.includes(owner)||!closest)return;
+  const p=closest,goal=v(p.team*PExt.pitchHalfW,0),toward=vnorm(vsub(goal,owner.pos));
+  const goalSide=vdot(vsub(p.pos,owner.pos),toward);
+  const exposed=vdist(owner.pos,b.pos);
+  if(!p.motion && goalSide>-.35 && gap<5.4){
+    const intercept=vadd(b.pos,vscl(owner.vel,.14));
+    const dir=vnorm(vsub(intercept,p.pos)),side=vdot(vperp(dir),vsub(b.pos,p.pos))>0?1:-1;
+    const slide=gap>1.12 && gap<1.94 && exposed>.71 && vlen(owner.vel)>4.1 &&
+      (vdist(goal,owner.pos)<23 || (Math.abs(owner.pos.y)>17 && goalSide<1.25)) && vdot(p.vel,dir)>-.4;
+    const poke=gap<1.06 && (exposed>.62 || (gap<.61 && exposed>.31));
+    if((slide||poke)&&!p.duelRest&&b.holdT>.43&&b.z<.45&&vdot(dir,p.face)>-.2){
+      p.motion={kind:slide?"slide":"tackle",t:0,duration:slide?1.04:.54,dir,side};
+      p.duelRest=slide?2.1:1.5;
+      st.stats.tackles[p.team===-1?'blue':'red']++;
+      const ps=st.stats.playerStats[p.idx];if(ps)ps.tackles++;
+    }else{
+      p.motion={kind:"delay",t:0,duration:.2,dir:vnorm(vsub(owner.pos,p.pos)),side};
+      const cushion=clamp(1.32+.12*vlen(owner.vel)-.56*exposed,.95,2.1);
+      p.tgt=pitchClamp(vadd(intercept,vscl(toward,cushion)));
+    }
+  }
+  // Read both exits once. Commit to the selected lane through the plant and burst.
+  if(!owner.motion && !owner.duelRest && b.holdT>.32 && Math.abs(owner.pos.y)>17 &&
+      -owner.team*owner.pos.x>-8 && -owner.team*owner.pos.x<49 && gap<4.3 && goalSide>0 && vdot(owner.face,v(-owner.team,0))>0){
+    const f=v(-owner.team,0),normal=vperp(f);
+    const room=(sign:number)=>{
+      const exit=vadd(owner.pos,vadd(vscl(f,3.3),vscl(normal,sign*2.6)));
+      if(Math.abs(exit.y)>PExt.pitchHalfH-1)return -10;
+      let r=6;
+      for(const q of active)if(q.team!==owner.team)r=Math.min(r,vdist(exit,vadd(q.pos,vscl(q.vel,.45))));
+      return r;
+    };
+    const left=room(1),right=room(-1);
+    if(Math.max(left,right)<1.65)return;
+    const side=left>right?1:-1;
+    const kind=gap<2.3?"cut":owner.footParams.ballControl>=8 && vlen(owner.vel)<3.3 && gap>3?"stepover":"feint";
+    owner.motion={kind,attack:true,t:0,duration:kind==="cut"?.76:1.12,dir:f,side};
+    owner.duelRest=2.3;
+    st.stats.dribbleAttempts[owner.team===-1?'blue':'red']++;
+    const ps=st.stats.playerStats[owner.idx];if(ps)ps.dribbles++;
+    logDribbleAttempt(st,owner);
+  }
+}
+
+function playMotion(st:State,p:Player){
+  const m=p.motion;if(!m || m.kind==="delay")return;
+  const u=m.t/m.duration,b=st.ball;
+  if(m.attack){
+    const plant=m.kind==="cut"?0:.34;
+    const across=u<plant?-.55:u<.68?1.15:.24;
+    p.act="dribble";
+    p.tgt=pitchClamp(vadd(p.pos,vscl(vadd(m.dir,vscl(vperp(m.dir),m.side*across)),4)));
+    return;
+  }
+  p.tgt=p.pos;
+  if(m.kind==="block"){
+    const lateral=vperp(m.dir);
+    p.tgt=vadd(p.pos,vscl(lateral,clamp(vdot(vsub(b.pos,p.pos),lateral),-.7,.7)));
+    return;
+  }
+  const slide=m.kind==="slide";
+  if(!m.hit && u>.12 && u<.51 && b.owner!==null && b.z<.43){
+    const other=st.pl[b.owner],offset=vsub(b.pos,p.pos);
+    const reach=slide?1.08:.94;
+    if(!other.isGK && other.team!==p.team && vlen(offset)<reach && vdot(offset,m.dir)>0 &&
+       Math.abs(vdot(offset,vperp(m.dir)))<.44){
+      p.motion={...m,hit:true};
+      other.motion=undefined;other.dt=.22;other.tgt=other.pos;
+      b.kickKind=null;
+      if(slide){
+        b.owner=null;b.free=true;b.lastTouchTeam=p.team;b.cooldown=.18;
+        b.vel=vscl(vnorm(vadd(m.dir,vscl(vperp(m.dir),m.side*.62))),6);
+        b.vz=.75;b.shot=false;b.kickActive=false;
+      }else give(b,p.idx,st.pl,st);
+      st.stats.tackleSuccess[p.team===-1?'blue':'red']++;
+      const ps=st.stats.playerStats[p.idx];if(ps)ps.tackleSuccess++;
+      logTackle(st,p,other.num,true);
+    }
+  }
+}
+
 export function update(st: State, dt: number) {
   if (st.over) {
     // ★ v10.2.0: Even after game over, keep counting down timers
@@ -4636,6 +4710,7 @@ export function update(st: State, dt: number) {
   // Phases: walk -> setup -> windup -> kick -> done
   // All timers use dt (speedMul-scaled), so V.FAST = fast animations
   if (st.setPieceRestart) {
+    for(const p of st.pl)p.motion=undefined;
     const sp = st.setPieceRestart;
     sp.timer += dt;
     
@@ -5052,10 +5127,13 @@ export function update(st: State, dt: number) {
     }
   }
   
+  contest(st,dt);
+  for(const p of st.pl)if(p.motion && (!st.scenarioActiveIdxs||st.scenarioActiveIdxs.has(p.idx)))playMotion(st,p);
   for (const i of evalOrder) {
     // ★ scenario mode: skip AI for players not in active set
     if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(i)) continue;
     const p = st.pl[i];
+    if(p.motion)continue
     p.dt -= dt;
     if (p.dt <= 0) {
       // ★ v11.19.0: Store actual elapsed dt for timer decrements inside decide functions
@@ -5067,6 +5145,10 @@ export function update(st: State, dt: number) {
         if(!p.isGK && b.holdT<.28-.14*control){
           p.act="move";p.tgt=vadd(p.pos,vscl(p.vel,.18));
           p.dt=.28-.14*control-b.holdT;
+        }else if(!p.isGK && b.holdT<1.55 && Math.abs(p.pos.y)>16 &&
+          -p.team*p.pos.x>-10 && -p.team*p.pos.x<42 && !p.duelRest &&
+          !st.pl.some(q=>q.team!==p.team && vdist(q.pos,p.pos)<2.1)){
+          p.act="carry";p.tgt=pitchClamp(vadd(p.pos,v(-p.team*7,-p.pos.y*.045)));
         }else decideHasBall(st, i);
       } else {
         decideNoBall(st, i);
@@ -5101,7 +5183,7 @@ export function update(st: State, dt: number) {
         if (dp.isGK) continue; // GK handled separately
         if (dp.team === b.lastTouchTeam) continue; // Don't deflect own team's shots (own goals are rare)
         const dBody = vdist(dp.pos, b.pos);
-        if (dBody < 0.75) { // Body collision radius ~0.75m
+        if (dBody < (dp.motion?.kind==="block" && b.z<.65 ? .91 : .75)) { // Body collision radius ~0.75m
           const ballSpd = vlen(b.vel);
           // Determine if it's a hand/arm area (lateral to body, above waist)
           const toBall = vsub(b.pos, dp.pos);
@@ -5196,6 +5278,7 @@ export function update(st: State, dt: number) {
         if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(i)) continue;
         const p = st.pl[i];
         // ★ v10.2.0: Per-player intercept radius
+        if(p.motion?.kind==="slide")continue;
         if(p.isGK && (b.gkPunchedT>0 || b.z>.55))continue;
         const pInterceptR = PExt.interceptRadius * (p.cardMods?.interceptRadius ?? 1.0);
         // v8.9.0: Use foot distance if available, fallback to body distance
@@ -5498,7 +5581,14 @@ export function update(st: State, dt: number) {
         const usedFoot = owner.footParams.dominantFoot === "R" ? owner.rightFoot : owner.leftFoot;
         const footPos = usedFoot.pos;
         const pushDir = vnorm(owner.face);
-        const touch=vadd(footPos,vscl(pushDir,pushDist*clamp01(vlen(owner.vel)/4)));
+        let touch=vadd(footPos,vscl(pushDir,pushDist*clamp01(vlen(owner.vel)/4)));
+        const m=owner.motion;
+        if(m?.attack){
+          const u=m.t/m.duration,plant=m.kind==="cut"?0:.34;
+          const cross=clamp01((u-plant)*4);
+          touch=vadd(owner.pos,vadd(vscl(m.dir,.36+pushDist*.54),vscl(vperp(m.dir),
+            m.side*(cross*.56-(m.kind==="feint"?.22:0)*(1-cross))*(1-clamp01((u-.67)*3)))));
+        }
         b.pos=vmove(b.pos,touch,(vlen(owner.vel)+4.5)*dt);
         
         // ★ v8.9.1: Animate dribbling foot (swing forward during touch)
@@ -5649,7 +5739,8 @@ export function update(st: State, dt: number) {
   for (const p of st.pl) {
     // ★ v11.32.0: Skip non-active players in scenario mode
     if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(p.idx)) continue;
-    const meet = p.isGK?p.tgt:tracking?.get(p.idx);
+    const m=p.motion;
+    const meet = p.isGK?p.tgt:m?undefined:tracking?.get(p.idx);
     if (meet) {
       p.tgt = meet;
       if(!p.isGK)p.act = "move";
@@ -5731,11 +5822,17 @@ export function update(st: State, dt: number) {
       }
     }
     
+    if(m){
+      const u=m.t/m.duration;
+      if(m.kind==="delay"||m.kind==="block")desiredVel=vscl(vnorm(desired),Math.min(4.5,dist*4));
+      else if(m.attack && m.kind!=="cut" && u<.34)desiredVel=vscl(vnorm(desired),1.75);
+      else if(!m.attack)desiredVel=vscl(m.dir,(m.kind==="slide"?5.8:3.3)*clamp01(1-u*1.85));
+    }
     const dv = vsub(desiredVel, p.vel);
     const dvLen = vlen(dv);
     if (dvLen > 0.0001) {
       const braking = meet && vdot(dv,p.vel)<0;
-      const dvStep = Math.min(dvLen, acc * (braking ? 1.45 : 1) * dt);
+      const dvStep = Math.min(dvLen, acc * (m?.kind==="slide"?3.2:m?1.65:braking ? 1.45 : 1) * dt);
       p.vel = vadd(p.vel, vscl(vnorm(dv), dvStep));
     }
     
@@ -5743,7 +5840,7 @@ export function update(st: State, dt: number) {
     p.pos = vadd(p.pos, vscl(p.vel, dt));
     
     // Target proximity: decelerate to prevent oscillation
-    if (!meet && dist < 0.2) {
+    if (!m && !meet && dist < 0.2) {
       p.vel = vscl(p.vel, 0.5);
     }
     
@@ -5752,6 +5849,8 @@ export function update(st: State, dt: number) {
       p.face = {...p.strike.direction};
     } else if(p.isGK) {
       p.face=b.owner===p.idx || vdist(p.pos,b.pos)<.25 ? v(-p.team,0):vnorm(vsub(b.pos,p.pos));
+    } else if(m && !m.attack){
+      p.face=m.dir;
     } else if (meet && vdist(b.pos,p.pos)>.15) {
       const look = vnorm(vsub(b.pos,p.pos));
       p.face = curSpeed<2 || vdist(b.pos,p.pos)<3 ? look :

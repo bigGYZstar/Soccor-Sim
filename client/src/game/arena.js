@@ -210,7 +210,7 @@ export function createArena(canvas) {
     if(!frames.length||frames.at(-1).time!==live.time){
       const b=live.ball;
       frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
-        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
+        pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,motion:p.motion,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
           pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
     }
     while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
@@ -258,6 +258,21 @@ export function createArena(canvas) {
       const wind=ease((age+.23)/.12)*(1-ease((age+.11)/.11));
       const follow=ease(age/.115)*(1-ease((age-.115)/.275));
       const kick=shot?Math.max(wind,weight,follow):0;
+      // Layer stance, weight transfer and recovery over the running cycle.
+      const m=p.motion,u=m?m.t/m.duration:0;
+      const blend=ease(u/.22)*(1-ease((u-.54)/.46))*(1-kick);
+      const sprint=ease((rig.pace-4.1)/3.6)*(1-kick);
+      const delay=m?.kind==='delay';
+      rig.guard=(rig.guard||0)+((delay?1:0)-(rig.guard||0))*(1-Math.exp(-dt*14));
+      const guard=rig.guard*(1-kick);
+      const slide=m?.kind==='slide'?blend:0;
+      const poke=m?.kind==='tackle'?blend:0;
+      const block=m?.kind==='block'?blend:0;
+      const trick=m?.attack?blend:0;
+      const sign=m?.side||1;
+      const fake=trick*sign*(m?.kind==='cut'?1:2*ease((u-.22)/.26)-1);
+      const circle=m?.kind==='stepover'?Math.min(1,u/.45)*Math.PI*2:0;
+      const low=guard*.15+block*.2+poke*.18+trick*.11;
       const jump=Math.max(0,p.jumpY||0);
       const gait=run*(1-kick);
       root.position.set(p.pos.x,.953+gait*(.067*Math.sin(rig.phase)**2-.057)-kick*.024+jump,-p.pos.y);
@@ -268,6 +283,14 @@ export function createArena(canvas) {
         side*(wind*.38-follow*.28),Math.cos(rig.phase)*gait*.05-side*kick*.105);
       trunk.rotation.z-=lean*1.04;
       trunk.rotation.x+=crouch*.45;
+      if(!p.isGK){
+        root.position.y+=(.175-root.position.y)*slide-low*(1-slide);
+        trunk.rotation.x+=.23*sprint+.25*guard+.28*poke+.26*block+.17*trick;
+        trunk.rotation.x+=(-.74-trunk.rotation.x)*slide;
+        trunk.rotation.z+=.32*fake+.22*sign*(slide+poke)-.16*sign*block;
+        trunk.rotation.y+=.37*fake+.33*sign*(poke+slide);
+        head.rotation.x-=.17*sprint+.19*guard+.17*block-.52*slide;
+      }
       const gaze=Math.atan2(b.pos.x-p.pos.x,p.pos.y-b.pos.y);
       head.rotation.x=-gait*.21+.1*kick;
       head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
@@ -282,6 +305,31 @@ export function createArena(canvas) {
         arm.rotation.z=s*(.15+gait*.1+kick*(active?.28:.61));
         arm.rotation.x=.18-gait*.76*swing+(active?1:-1)*(follow-wind)*.55;
         elbow.rotation.x=-.33-gait*.87-kick*.31;
+        if(!p.isGK){
+          const lead=s===sign,plant=guard+block;
+          hip.rotation.z=s*(.045+.34*guard+.48*block+.17*trick);
+          hip.rotation.x+=swing*.27*sprint-.45*plant-.24*trick-(lead?1.02:.29)*poke;
+          knee.rotation.x+=.45*sprint*bend+.88*plant+.48*trick+(lead?-.15:.72)*poke;
+          arm.rotation.x-=.45*sprint*swing+.31*plant;
+          arm.rotation.z+=s*(.55*guard+.67*poke+.41*trick-.13*block)+.28*fake;
+          elbow.rotation.x-=.31*sprint+.42*guard;
+          if(lead && circle){
+            hip.rotation.z+=s*.65*Math.sin(circle)*trick;
+            hip.rotation.x-=.56*(1-Math.cos(circle))*trick;
+            knee.rotation.x+=.48*Math.sin(circle/2)*trick;
+          }
+          if(slide){
+            hip.rotation.x+=((lead?-1.48:-2.19)-hip.rotation.x)*slide;
+            knee.rotation.x+=((lead?.06:1.42)-knee.rotation.x)*slide;
+            foot.rotation.x+=.96*slide;
+            arm.rotation.x+=((lead?1.35:-.81)-arm.rotation.x)*slide;
+            arm.rotation.z+=s*.61*slide;
+          }
+          // Keep boots above turf during the drop to a slide.
+          const h=hip.rotation.x,k=knee.rotation.x;
+          const depth=(.437*Math.cos(h)+.425*Math.cos(h+k))*Math.cos(hip.rotation.z);
+          root.position.y=Math.max(root.position.y,depth+.077);
+        }
         if(p.isGK&&!kick){
           const dive=Math.abs(lean);
           const stretch=reach+dive+crouch;
