@@ -213,7 +213,7 @@ export function createArena(canvas) {
        live.kickoffReady||live.halftimeShow||live.over))frames.length=0;
     if(!frames.length||frames.at(-1).time!==live.time){
       const b=live.ball;
-      frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner},
+      frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner,passer:b.kickActive?b.lastKickerIdx:null},
         pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,motion:p.motion,arm:p.arm,booked:p.booked,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
           pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
     }
@@ -405,10 +405,9 @@ export function createArena(canvas) {
     eye.set(focus.x+Math.sin(theta)*radius,alt*zoom*(view===3?portrait:1)+focus.y,focus.z+Math.cos(theta)*radius);
     camera.position.copy(eye);camera.fov=fov;camera.far=Math.max(360,radius*4);
     camera.lookAt(focus);camera.updateProjectionMatrix();renderer.render(scene,camera);
-    const active=st.pl[b.owner]??st.pl.reduce((best,p)=>{
-      const dist=q=>(q.pos.x-bx)**2+(q.pos.y-by)**2;
-      return dist(p)<dist(best)?p:best;
-    });
+    // Keep the passer card in flight, but only label a player in possession.
+    const active=st.pl[b.owner];
+    if(!active){overlay.show(live.pl[b.passer]??null,-1,-1);return}
     marker.set(active.pos.x,2.12,-active.pos.y).project(camera);
     overlay.show(live.pl[active.idx],marker.x*.5+.5,.5-marker.y*.5);
   }

@@ -51,3 +51,12 @@ it("releases a ready goal kick exactly once before the wait timeout",()=>{
   expect(s.ball.kickSeq).toBe(seq+1);
   expect(s.setPieceRestart).toBeNull();
 });
+it("carries into space instead of automatically returning the ball",()=>{
+  const s=buildUp(),p=s.pl[6];
+  s.pl[9].pos={x:-23,y:3};
+  Object.assign(s.ball,{lastKickerIdx:9,kickTeam:p.team,holdT:1.8});
+  decideHasBall(s,6);
+  expect(p.act).toBe("carry");
+  expect(p.tgt.x>p.pos.x+4).toBe(true);
+  expect(s.ball.owner).toBe(6);
+});

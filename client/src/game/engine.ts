@@ -1061,7 +1061,7 @@ function canRecycle(st:State,p:Player,q:Player){
   const {near,room}=runningLane(st,p);
   // A cutback into the box is an attacking pass.
   if(-p.team*p.pos.x>37 && Math.abs(q.pos.y)+4<Math.abs(p.pos.y) && loss<11)return true;
-  if(near>3.5 && (room>5 || loss>5))return false;
+  if(near>3.5 && (room>5 || loss>5 || -p.team*p.pos.x<32))return false;
   if(loss>(near<2.4?24:13) || (q.isGK && near>3.5))return false;
   const lane=vsub(q.pos,p.pos),len2=vdot(lane,lane);
   return !st.pl.some(d=>{
@@ -1140,8 +1140,14 @@ function passOption(st:State,p:Player,onlyAir=false,relaxed=false){
     if(air)value-=6.5;
     else value+=Math.min(clearance,3)*.6;
     if(q.role==="MID" && f*p.pos.x<16)value+=1.8;
-    if(q.passAndMoveTimer>0&&gain>2)value+=3;
-    if(q.idx===st.ball.lastPasserIdx&&gain<2)value-=5;
+    // A return should beat a defender or release the runner into space.
+    if(q.idx===st.ball.lastKickerIdx && st.ball.kickTeam===p.team){
+      const breaksLine=gain>4 && space>2.6 && next.room>3 && clearance>1.25;
+      if(!breaksLine && !cross)value-=pressure<1.6?2:7;
+      else if(breaksLine && q.passAndMoveTimer>0)value+=1;
+    }
+    if(gain<0 && pressure>1.5 && !cross && !switchPlay)value-=4;
+    if(gain>5 && space<2.4 && !cross)value-=3;
     if(q.isGK)value-=4;
     if(pressure<2.6)value+=2;
     if(cross)value+=6;
@@ -1669,37 +1675,41 @@ export function decideHasBall(st: State, idx: number) {
   });
   const angle=(PExt.pitchHalfW-x)/Math.max(1,goal);
   const shot=goal<23 && angle>.53 ?
-    20-goal*.83-(1-angle)*16-(blocked?10:0)
+    18-goal*.92-(1-angle)*16-(blocked?10:0)
     +((me.cardMods?.shotAccuracy??1)-1)*8: -Infinity;
   const draw=wide&&x>-8&&x<44&&!me.duelRest&&lane.near>1.6&&lane.near<6&&
     st.pl.filter(q=>q.team!==me.team&&!q.isGK&&participates(st,q)&&vdist(q.pos,me.pos)<6).length===1;
-  const free=lane.room>5 && lane.near>3.3;
-  const settle=free && b.holdT<(me.role==="DEF"?1.65:2.35);
-  const carry=4+Math.min(8,lane.room)*.78+control*2+(runner?1.3:0)
+  const free=lane.room>4.6 && lane.near>2.6;
+  const settle=free && b.holdT<(me.role==="DEF"?2.5:3.2);
+  const carry=4+Math.min(8,lane.room)*.88+control*2+(runner?1.3:0)
     +(draw&&b.holdT<1.65?8:0)+(settle?8:0)-Math.max(0,b.holdT-1.6)*3;
   // Take time to open the hips, unless a first-time layoff or an urgent
   // outlet is available. Keep the ball on the side away from pressure.
   const urgent=lane.near<1.1;
-  const wall=option && option.target.passAndMoveTimer>0 && option.value>15 && (option.target.pos.x-me.pos.x)*f>3 && !free;
-  const scan=urgent?1.1:wall?.52:lane.near<2.4?1.95:2.85;
-  const build=x<12 && lane.near>2.5 && !wall && me.role!=="FWD";
+  const gain=option?(option.target.pos.x-me.pos.x)*f:0;
+  const wall=option && option.target.passAndMoveTimer>0 && option.value>15 && gain>4 && !free;
+  const build=x<12 && !wall && me.role!=="FWD";
+  const through=gain>8 && option && option.value>16 && !free;
+  const scan=urgent?1.25:wall?.52:through?2.1:lane.near<2?2.45:build?4.1:3.25;
   const pass=(option?.value??-Infinity)-(b.holdT<scan?15:0);
-  if(shot>Math.max(pass,carry,7) || (goal<8 && angle>.55 && !blocked)){
+  if((shot>Math.max(option?.value??-Infinity,carry,7) || (goal<7.5 && angle>.65 && !blocked)) && (vdot(me.face,toGoal)>.35 || goal<4)){
     const keeper=st.pl.find(q=>q.isGK&&q.team!==me.team);
     const far=(keeper?.pos.y??me.pos.y)>0?-1:1;
     const balance=vdot(me.face,vnorm(vsub(gc,me.pos)));
-    const spread=(2.1+goal*.33+(1-balance)*2.2+Math.max(0,2.2-lane.near))/(me.cardMods?.shotAccuracy??1);
-    kick(st,idx,PExt.shotSpeed,true,v(gc.x,far*1.28+rng(-spread,spread)));
+    const spread=(2.7+goal*.39+(1-balance)*2.2+Math.max(0,2.2-lane.near))/(me.cardMods?.shotAccuracy??1);
+    // Close finishes use a shorter backswing, especially under pressure.
+    const power=clamp(.53+.021*goal+.08*balance-.06*Math.max(0,2-lane.near),.52,1);
+    kick(st,idx,PExt.shotSpeed*power,true,v(gc.x,far*1.28+rng(-spread,spread)));
     return;
   }
-  if(!free && !draw && !urgent && b.holdT<(build?2.5:scan) && option && !wall){
+  if(!free && !draw && !urgent && b.holdT<scan && option && !wall){
     const nearest=st.pl.filter(q=>q.team!==me.team && participates(st,q))
       .sort((a,c)=>vdist(a.pos,me.pos)-vdist(c.pos,me.pos))[0];
     const away=nearest?vnorm(vsub(me.pos,nearest.pos)):forward;
     const open=vnorm(vadd(away,vscl(vnorm(vsub(option.target.pos,me.pos)),.6)));
-    me.act="carry";me.tgt=pitchClamp(vadd(me.pos,vscl(open,1.3)));return;
+    me.act="carry";me.tgt=pitchClamp(vadd(me.pos,vscl(open,1.75)));return;
   }
-  if(option && pass>=carry && (b.holdT>=scan || urgent && b.holdT>1.02 || wall && b.holdT>.22)){
+  if(option && pass>=carry && (b.holdT>=scan || urgent && b.holdT>1.22 || wall && b.holdT>.22)){
     if(option.air)doLongPassTo(st,idx,option.target.idx);
     else doPassTo(st,idx,option.target.idx);
     return;
@@ -1784,7 +1794,13 @@ export function decideNoBall(st:State,idx:number){
   const dist=vdist(p.pos,ball),ownGoal=v(-f*PExt.pitchHalfW,0);
   const goalSide=vnorm(vsub(ownGoal,ball));
   if(rank===0 && dist<(x>12?10:16)){
-    p.tgt=pitchClamp(vadd(vadd(ball,vscl(anchor.vel,.2)),vscl(goalSide,1.4)));
+    p.tgt=pitchClamp(vadd(vadd(ball,vscl(anchor.vel,.2)),vscl(goalSide,x>8?2.1:x>-18?1.55:1.18)));
+    return;
+  }
+  if(rank===1 && x<-25 && dist<16){
+    // Protect the direct route to goal instead of following the first presser wide.
+    const depth=clamp(vdist(ball,ownGoal)*.22,1.8,4.5);
+    p.tgt=pitchClamp(vadd(ball,vscl(goalSide,depth)));
     return;
   }
   if(rank===1 && dist<13){
@@ -2761,7 +2777,7 @@ function positionKeeper(st:State,g:Player,dt:number) {
     // Close down a through runner before the strike, staying inside the box.
     const duel=near && !b.free && !hasBall && depth<16 && Math.abs(b.pos.y)<10;
     if(duel)low=.52;
-    const step=duel?clamp(depth*.30,1,4.5):hasBall?clamp(depth*.09,2,7):clamp(depth*.11,1,4.8);
+    const step=duel?clamp(depth*.39,1,5.4):hasBall?clamp(depth*.09,2,7):clamp(depth*.11,1,4.8);
     g.tgt=v(sign*(P.pitchHalfW-step),clamp(b.pos.y*step/Math.max(step,depth),-3.2,3.2));
     g.act="move";
     if(duel && b.owner!==null && b.z<.55 && vdist(g.pos,b.pos)<.87 &&
@@ -2772,6 +2788,8 @@ function positionKeeper(st:State,g:Player,dt:number) {
       g.gkAnimState="catch";g.gkAnimTimer=.65;g.tgt={...g.pos};
     }
     if (near && incoming && (b.shot || b.lastKickType==="LONG")) {
+      // Stay set at the angle already closed down until the ball can be read.
+      if(b.shot)g.tgt={...g.pos};
       const reaction=(depth<12?.11:.19)/skill;
       const flight={...b,pos:{...b.pos},vel:{...b.vel}};
       let eta=0;
@@ -2817,7 +2835,7 @@ function keeperContact(st:State,previousZ:number) {
   const t=clamp((plane-b.prevPos.x)/(b.pos.x-b.prevPos.x||1),0,1);
   const contact=vlerp(b.prevPos,b.pos,t),z=previousZ+(b.z-previousZ)*t;
   const dy=contact.y-g.pos.y, offset=dy-pose.lean*1.04;
-  const reach=.52+.43*Math.abs(pose.lean)+.18*pose.low;
+  const reach=.56+.53*Math.abs(pose.lean)+.18*pose.low;
   const top=1.79+.74*pose.lift-.58*pose.low-.36*Math.abs(pose.lean);
   const key=g.isBlue?'blue':'red';
   const isShot=b.shot;
@@ -3003,11 +3021,14 @@ function contest(st:State,dt:number){
     if(committed && openSide<1.65)return;
     const side=crossing && (shift>0?right:left)>1.65 ? -Math.sign(shift) :
       (committed || (Math.abs(shift)>.45 && openSide>=1.65))?opposite:left>right?1:-1;
-    const square=Math.abs(offset)<.42 && Math.abs(shift)<.48 && Math.abs(closing)<.85 &&
-      vdot(p.face,f)<-.88 && Math.min(left,right)>2 && Math.abs(left-right)<.85;
-    const scissors=square && owner.footParams.ballControl>=9 && vlen(owner.vel)<2.35 &&
-      gap>1.85 && gap<2.5 && exposed<.53 && b.holdT>.38;
-    if(!scissors && !committed && closing<.1 && Math.abs(shift)<.3)return;
+    const square=Math.abs(offset)<.64 && Math.abs(shift)<.85 && Math.abs(closing)<2.2 &&
+      vdot(p.face,f)<-.7 && Math.min(left,right)>1.8 && !committed;
+    const scissors=square && owner.footParams.ballControl>=8 && vlen(owner.vel)<3.9 &&
+      gap>1.55 && gap<2.7 && exposed<.74 && b.holdT>.38;
+    // Keep running if the marker is backing off or has not picked a side.
+    if(!scissors && !committed && !crossing &&
+       (closing<-.4 || Math.abs(shift)<.65 || gap<1.35 || openSide<2))return;
+    if(committed && gap<1.05)return;
     const kind=scissors?"stepover":committed || gap<1.25 || vlen(owner.vel)>6.8?"cut":"feint";
     owner.motion={kind,marker:p.idx,attack:true,t:0,duration:kind==="cut"?.68:.93,dir:f,side};
     owner.duelRest=4.5;
