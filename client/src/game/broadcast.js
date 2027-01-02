@@ -9,7 +9,7 @@ export function createBroadcast(update){
       staminaShort:p.staminaShort,pos:{...p.pos},face:{...p.face},vel:{...p.vel},
       motion:p.motion&&{...p.motion},arm:p.arm&&{...p.arm},booked:p.booked,
       keeper:p.keeper&&{...p.keeper},gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
-      jumpY:p.jumpY,strike:p.strike}))
+      reception:p.reception,profile:p.profile,noddedAt:p.noddedAt,jumpY:p.jumpY,strike:p.strike}))
   });
   function play(auto){
     if(!clip||playback)return;

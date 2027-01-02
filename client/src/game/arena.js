@@ -215,7 +215,7 @@ export function createArena(canvas) {
       const b=live.ball;
       frames.push({time:live.time,half:live.half,ball:{pos:{...b.pos},vel:{...b.vel},z:b.z,owner:b.owner,passer:b.kickActive?b.lastKickerIdx:null},
         pl:live.pl.map(p=>({idx:p.idx,cardName:p.cardName,cardNameEn:p.cardNameEn,num:p.num,isBlue:p.isBlue,isGK:p.isGK,motion:p.motion,arm:p.arm,booked:p.booked,keeper:p.keeper,gkAnimState:p.gkAnimState,gkAnimTimer:p.gkAnimTimer,
-          pos:{...p.pos},vel:{...p.vel},face:{...p.face},jumpY:p.jumpY,strike:p.strike}))});
+          pos:{...p.pos},vel:{...p.vel},face:{...p.face},reception:p.reception,profile:p.profile,noddedAt:p.noddedAt,jumpY:p.jumpY,strike:p.strike}))});
     }
     while(frames.length>1&&frames[1].time<=live.time-.23/22.5)frames.shift();
     return frames[0];
@@ -240,7 +240,11 @@ export function createArena(canvas) {
       rig.pace+=(speed-rig.pace)*(1-Math.exp(-dt*14));
       const run=Math.min(1,rig.pace/6.4);
       // Integrate cadence in pitch time. Short steps on turns, longer strides at speed.
-      rig.phase+=dt*Math.min(8.3+run*4.9,rig.pace*6.5);
+      const build=p.profile?.build, strideRatio=build?.stride??1;
+      const tall=(build?.height??180)/180, width=.84+(build?.width??64)*.0025;
+      const closeControl=b.owner===p.idx&&!p.isGK?(build?.low??50)/100:0;
+      root.scale.set(width,tall,width);
+      rig.phase+=dt*Math.min(8.3+run*4.9,rig.pace*6.5)/strideRatio;
       const future=live.pl[p.idx].strike;
       const pose=p.keeper||{lean:0,lift:0,low:0};
       const carrying=p.isGK&&b.owner===p.idx&&['catch','hold'].includes(p.gkAnimState);
@@ -313,6 +317,15 @@ export function createArena(canvas) {
         trunk.rotation.y+=.37*fake+.33*sign*(poke+slide);
         head.rotation.x-=.17*sprint+.19*guard+.17*block-.52*slide;
       }
+      const contact=p.reception;
+      const progress=contact?(st.time-contact.time)*22.5/contact.duration:2;
+      const absorb=progress>=0&&progress<1?Math.sin(Math.PI*(.32+.68*progress)):0;
+      const chest=contact?.kind==="chest"?absorb:0;
+      trunk.rotation.x-=chest*.48;
+      const aerial=Math.min(1,jump*3);
+      const nod=Math.max(0,1-Math.abs((st.time-(p.noddedAt??-1))*22.5-.06)/.23);
+      root.position.y-=closeControl*.088*(1-kick);
+      trunk.rotation.x+=closeControl*.16+((build?.lean??.14)-.14)*sprint+nod*.38-aerial*.15;
       rig.caution.visible=!!p.booked;
       rig.caution.rotation.y=-rig.turn+angle;
       const marker=m?.attack && u<.46?st.pl[m.marker]:null;
@@ -323,7 +336,7 @@ export function createArena(canvas) {
       rig.fabric.scale.z=grip?.205:.06;
       rig.fabric.position.z=grip?-.24:-.08;
       if(grip){trunk.rotation.x-=.36;trunk.rotation.z+=hand.side*.18}
-      head.rotation.x=-gait*.16-.12*sprint+.1*kick;
+      head.rotation.x=nod*.34-closeControl*.08-gait*.16-.12*sprint+.1*kick;
       head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
       for(const {s,hip,knee,foot,arm,elbow} of limbs){
         const swing=s*Math.sin(rig.phase),bend=Math.max(0,s*Math.cos(rig.phase));
@@ -335,10 +348,10 @@ export function createArena(canvas) {
         const support=cycle<stance;
         const uLeg=support?cycle/stance:(cycle-stance)/(1-stance);
         const arc=support?0:Math.sin(Math.PI*uLeg)**2;
-        const stride=(reverse?-.21:.23+.14*run)*Math.min(1,rig.pace/1.85);
+        const stride=strideRatio*(reverse?-.21:.23+.14*run)*Math.min(1,rig.pace/1.85);
         const z=stride*(support?1-2*uLeg:-Math.cos(Math.PI*uLeg));
         const lift=arc*(.11+.28*run)*Math.min(1,rig.pace/1.85)*(1.27-.65*uLeg);
-        const height=Math.max(.34,root.position.y-.084-lift);
+        const height=Math.max(.34,root.position.y-jump-.084-lift);
         const kneeFlex=Math.acos(Math.max(-1,Math.min(1,(height*height+z*z-.437**2-.425**2)/(2*.437*.425))));
         const hipFlex=-Math.atan2(z,height)-Math.atan2(.425*Math.sin(kneeFlex),.437+.425*Math.cos(kneeFlex));
         const pump=(reverse?-1:1)*Math.cos(phase+Math.PI*(.5-stance));
@@ -422,7 +435,23 @@ export function createArena(canvas) {
             elbow.rotation.x=-.22;
           }
         }
+        if(contact&&absorb){
+          arm.rotation.z+=s*chest*.62;
+          if(s===contact.side&&!chest){
+            const lift=contact.kind==="thigh"?1.34:contact.kind==="instep"?.88:.42;
+            hip.rotation.x+=(-lift-hip.rotation.x)*absorb;
+            knee.rotation.x+=(lift*.81-knee.rotation.x)*absorb;
+            foot.rotation.y+=s*absorb*(contact.kind==="outside"?-.56:contact.kind==="inside"?.69:0);
+            if(contact.kind==="sole")foot.rotation.x-=.52*absorb;
+          }
+        }
+        if(aerial){
+          hip.rotation.x-=aerial*(s>0?.61:.18);
+          knee.rotation.x+=aerial*.65;
+          arm.rotation.z+=s*aerial*.87;
+        }
       }
+      root.position.y=(root.position.y-jump)*tall+jump;
       root.updateMatrixWorld(true);
       for(const [batch,o,color] of parts){
         batch.setColorAt(batch.count,color);batch.setMatrixAt(batch.count++,o.matrixWorld);

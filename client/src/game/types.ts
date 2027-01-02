@@ -205,6 +205,11 @@ export interface Player {
   posLabel: string;  // ★ v9.11.0: Detailed position label (RCB, LCB, LB, RB, etc.)
   // ★ v10.1.0: Gacha card integration
   cardName?: string;       // Player name from gacha card (e.g. "メッシ")
+  profile?: ReturnType<typeof import("./profiles").playerProfile>;
+  reception?: {kind:"chest"|"thigh"|"instep"|"outside"|"inside"|"sole";time:number;
+    duration:number;side:number;dir:V;z:number;distance:number};
+  jumpTime?: number;
+  noddedAt?: number;
   skillMoves?: number; // 1..5
   cardNameEn?: string;     // English name (e.g. "L. Messi")
   cardOverall?: number;    // Overall rating from card (50-99)
@@ -295,7 +300,7 @@ export interface Ball {
   spinY: number;     // Top/back spin (rad/s) - positive = topspin, negative = backspin
   spinDecay: number; // Spin decay rate per second
   kickFoot: "L" | "R" | null;  // Which foot kicked the ball (for spin direction)
-  kickStyle: "inside" | "outside" | "instep" | "inner" | "rabona" | "toe" | null;  // Kick technique
+  kickStyle: "inside" | "outside" | "instep" | "inner" | "rabona" | "toe" | "header" | null;  // Kick technique
   // ★ v11.24.0: GK catch/punch tracking
   recentBounceT: number;  // Time since last ground bounce (0 = just bounced, Infinity = never)
   gkPunchedT: number;     // Countdown after GK punch (prevents immediate re-save)
