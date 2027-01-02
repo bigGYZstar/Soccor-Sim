@@ -239,7 +239,8 @@ export function createArena(canvas) {
       const speed=Math.min(9,Math.hypot(p.vel.x,p.vel.y));
       rig.pace+=(speed-rig.pace)*(1-Math.exp(-dt*14));
       const run=Math.min(1,rig.pace/6.4);
-      rig.phase+=dt*(6+run*8)*Math.min(1,rig.pace*2);
+      // Integrate cadence in pitch time. Short steps on turns, longer strides at speed.
+      rig.phase+=dt*Math.min(8.3+run*4.9,rig.pace*6.5);
       const future=live.pl[p.idx].strike;
       const pose=p.keeper||{lean:0,lift:0,low:0};
       const carrying=p.isGK&&b.owner===p.idx&&['catch','hold'].includes(p.gkAnimState);
@@ -249,11 +250,15 @@ export function createArena(canvas) {
       const prepare=ease((age+.23)/.22),recover=ease((age-.1)/.29);
       const weight=shot?prepare*(1-recover):0;
       const side=shot?.foot==='L'?1:-1;
+      const style=shot?.style;
+      const rabona=style==='rabona',outside=style==='outside',toe=style==='toe';
+      const inner=style==='inner',drive=style==='instep';
       const power=shot?.power??0;
-      const face=Math.atan2(p.face.x,-p.face.y);
+      const running=!p.isGK && speed>2.35 && (!p.motion || p.motion.kind==='delay');
+      const face=running?Math.atan2(p.vel.x,-p.vel.y):Math.atan2(p.face.x,-p.face.y);
       const heading=shot?Math.atan2(shot.direction.x,-shot.direction.y):face;
       const step=wrapAngle(face-rig.turn);
-      const normal=rig.turn+step*(mode<0?1:1-Math.exp(-dt*12));
+      const normal=rig.turn+step*(mode<0?1:1-Math.exp(-dt*(running?19:12)));
       // Turn on the short arc. Hold the pelvis in line through impact.
       if(shot&&age<0){
         if(rig.preparing!==shot.time){
@@ -262,7 +267,8 @@ export function createArena(canvas) {
         }
         rig.turn=rig.start+wrapAngle(heading-rig.start)*prepare;
       }else rig.turn=normal+wrapAngle(heading-normal)*weight;
-      const wind=ease((age+.23)/.12)*(1-ease((age+.11)/.11));
+      const wind=toe?ease((age+.1)/.05)*(1-ease((age+.05)/.05)):
+        ease((age+.23)/.12)*(1-ease((age+.11)/.11));
       const follow=ease(age/.115)*(1-ease((age-.115)/.275));
       const kick=shot?Math.max(wind,weight,follow):0;
       // Layer stance, weight transfer and recovery over the running cycle.
@@ -282,20 +288,26 @@ export function createArena(canvas) {
       const sign=m?.side||1;
       const fake=trick*sign*(m?.kind==='cut'?1:2*ease((u-.22)/.26)-1);
       const circle=m?.kind==='stepover'?Math.min(1,u/.45)*Math.PI*2:0;
+      const cross=rabona?ease((age+.2)/.18)*(1-ease((age-.08)/.23)):0;
       const low=guard*.15+block*.2+poke*.18+trick*.11;
       const jump=Math.max(0,p.jumpY||0);
-      const gait=run*(1-kick);
-      root.position.set(p.pos.x,.953+gait*(.067*Math.sin(rig.phase)**2-.057)-kick*.024+jump,-p.pos.y);
+      const along=Math.sin(rig.turn)*p.vel.x-Math.cos(rig.turn)*p.vel.y;
+      const reverse=along<-.4;
+      const gait=run*(1-kick)*(reverse?.58:1);
+      root.position.set(p.pos.x,.934+gait*(.067*Math.sin(rig.phase)**2-.064)-kick*.024+jump,-p.pos.y);
       root.rotation.y=rig.turn;
       root.position.y+=reach*.32-crouch*.33;
       root.position.z-=pose.lean*.29;
-      trunk.rotation.set(.07+gait*.24+kick*.09,Math.sin(rig.phase)*gait*.2+
+      trunk.rotation.set(.05+gait*.16+kick*.09,Math.sin(rig.phase)*gait*.09+
         side*(wind*.38-follow*.28),Math.cos(rig.phase)*gait*.05-side*kick*.105);
       trunk.rotation.z-=lean*1.04;
+      trunk.rotation.z+=side*(cross*.36+(outside?.16:inner?.12:0)*weight);
+      trunk.rotation.y+=side*(cross*.48+(inner?.26:outside?-.24:0)*weight);
+      trunk.rotation.x+=(drive?.19:toe?.09:0)*weight;
       trunk.rotation.x+=crouch*.45;
       if(!p.isGK){
         root.position.y+=(.175-root.position.y)*slide-low*(1-slide);
-        trunk.rotation.x+=.23*sprint+.25*guard+.28*poke+.26*block+.17*trick;
+        trunk.rotation.x+=.14*sprint+.25*guard+.28*poke+.26*block+.17*trick;
         trunk.rotation.x+=(-.74-trunk.rotation.x)*slide;
         trunk.rotation.z+=.32*fake+.22*sign*(slide+poke)-.16*sign*block;
         trunk.rotation.y+=.37*fake+.33*sign*(poke+slide);
@@ -311,10 +323,25 @@ export function createArena(canvas) {
       rig.fabric.scale.z=grip?.205:.06;
       rig.fabric.position.z=grip?-.24:-.08;
       if(grip){trunk.rotation.x-=.36;trunk.rotation.z+=hand.side*.18}
-      head.rotation.x=-gait*.21+.1*kick;
+      head.rotation.x=-gait*.16-.12*sprint+.1*kick;
       head.rotation.y=Math.max(-.65,Math.min(.65,wrapAngle(gaze-rig.turn)))*.72*(1-kick);
       for(const {s,hip,knee,foot,arm,elbow} of limbs){
         const swing=s*Math.sin(rig.phase),bend=Math.max(0,s*Math.cos(rig.phase));
+        // Positive local Z is forward. Plant under the hips, push back, then
+        // fold the trailing knee during recovery, never while bearing weight.
+        const phase=(rig.phase+(s<0?Math.PI:0))%(2*Math.PI);
+        const cycle=phase/(2*Math.PI);
+        const stance=.37-.12*run;
+        const support=cycle<stance;
+        const uLeg=support?cycle/stance:(cycle-stance)/(1-stance);
+        const arc=support?0:Math.sin(Math.PI*uLeg)**2;
+        const stride=(reverse?-.21:.23+.14*run)*Math.min(1,rig.pace/1.85);
+        const z=stride*(support?1-2*uLeg:-Math.cos(Math.PI*uLeg));
+        const lift=arc*(.11+.28*run)*Math.min(1,rig.pace/1.85)*(1.27-.65*uLeg);
+        const height=Math.max(.34,root.position.y-.084-lift);
+        const kneeFlex=Math.acos(Math.max(-1,Math.min(1,(height*height+z*z-.437**2-.425**2)/(2*.437*.425))));
+        const hipFlex=-Math.atan2(z,height)-Math.atan2(.425*Math.sin(kneeFlex),.437+.425*Math.cos(kneeFlex));
+        const pump=(reverse?-1:1)*Math.cos(phase+Math.PI*(.5-stance));
         const active=s===side;
         const hipAngle=active?-.37+wind*(.62+.27*power)-follow*(.37+.62*power):-.18;
         hip.rotation.x=(-.11+run*(.73*swing-.22))*(1-kick)+kick*hipAngle;
@@ -325,14 +352,34 @@ export function createArena(canvas) {
         arm.rotation.x=.18-gait*.76*swing+(active?1:-1)*(follow-wind)*.55;
         elbow.rotation.x=-.33-gait*.87-kick*.31;
         if(!p.isGK){
+          const locomotion=(1-kick)*(1-blend)*(1-guard)*ease(rig.pace/1.6);
+          hip.rotation.x+=(hipFlex-hip.rotation.x)*locomotion;
+          knee.rotation.x+=(kneeFlex-knee.rotation.x)*locomotion;
+          foot.rotation.x+=(-hipFlex-kneeFlex+.38*arc-foot.rotation.x)*locomotion;
+          arm.rotation.x+=(.24+pump*(.38+.56*run)-arm.rotation.x)*locomotion;
+          elbow.rotation.x+=(-.58-.70*run-elbow.rotation.x)*locomotion;
+          if(active&&kick){
+            const turn=outside?-.61:inner?.42:rabona?.51:shot?.inside?.84:0;
+            foot.rotation.y=side*turn*weight;
+            foot.rotation.x+=(drive?.45:inner?.22:outside?.26:toe?-.12:0)*weight;
+            hip.rotation.x+=(drive?.28:inner?.12:toe?-.49:0)*wind;
+            hip.rotation.x+=(toe?.30:drive?-.16:0)*follow;
+            if(toe)knee.rotation.x-=.65*wind;
+            if(rabona){
+              hip.rotation.x+=.66*wind-.1*follow;
+              knee.rotation.x+=.48*wind;
+            }
+          }
           if(highlight?.celebrate===p.idx)arm.rotation.z=s*(.2+highlight.lift*2.15);
           const lead=s===sign,plant=guard+block;
-          hip.rotation.z=s*(.045+.34*guard+.48*block+.17*trick);
-          hip.rotation.x+=swing*.27*sprint-.45*plant-.24*trick-(lead?1.02:.29)*poke;
-          knee.rotation.x+=.45*sprint*bend+.88*plant+.48*trick+(lead?-.15:.72)*poke;
-          arm.rotation.x-=.45*sprint*swing+.31*plant;
+          hip.rotation.z=s*(.026+.34*guard+.48*block+.17*trick);
+          if(active)hip.rotation.z+=s*((outside?.14:inner?.13:shot?.inside?.09:0)*weight-.55*cross);
+          else if(rabona)hip.rotation.z+=s*.105*cross;
+          hip.rotation.x+=-.45*plant-.24*trick-(lead?1.02:.29)*poke;
+          knee.rotation.x+=.88*plant+.48*trick+(lead?-.15:.72)*poke;
+          arm.rotation.x-=.31*plant;
           arm.rotation.z+=s*(.55*guard+.67*poke+.41*trick-.13*block)+.28*fake;
-          elbow.rotation.x-=.31*sprint+.42*guard;
+          elbow.rotation.x-=.42*guard;
           if(lead && circle){
             hip.rotation.z+=s*.65*Math.sin(circle)*trick;
             hip.rotation.x-=.56*(1-Math.cos(circle))*trick;
@@ -386,9 +433,11 @@ export function createArena(canvas) {
     const next=b.owner==null?null:live.pl[b.owner].strike;
     if(next&&next.time>st.time && !(st.pl[b.owner].isGK&&b.z>.1)){
       const p=st.pl[b.owner],d=next.direction,side=next.foot==='L'?1:-1;
+      const lateral=next.style==='rabona'?-.22:.15;
+      const forward=next.style==='rabona'?.13:.35;
       const settle=ease(1-(next.time-st.time)*22.5/.17);
-      bx+=(p.pos.x+.35*d.x-.15*side*d.y-bx)*settle;
-      by+=(p.pos.y+.35*d.y+.15*side*d.x-by)*settle;
+      bx+=(p.pos.x+forward*d.x-lateral*side*d.y-bx)*settle;
+      by+=(p.pos.y+forward*d.y+lateral*side*d.x-by)*settle;
     }
     ball.position.set(bx,.11+Math.max(0,b.z||0),-by);
     ball.rotation.x-=dt*b.vel.y*8;ball.rotation.z-=dt*b.vel.x*8;

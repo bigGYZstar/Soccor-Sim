@@ -205,6 +205,7 @@ export interface Player {
   posLabel: string;  // ★ v9.11.0: Detailed position label (RCB, LCB, LB, RB, etc.)
   // ★ v10.1.0: Gacha card integration
   cardName?: string;       // Player name from gacha card (e.g. "メッシ")
+  skillMoves?: number; // 1..5
   cardNameEn?: string;     // English name (e.g. "L. Messi")
   cardOverall?: number;    // Overall rating from card (50-99)
   cardRarity?: string;     // Rarity (ICON, HERO, UR, SR, R, N)
@@ -228,7 +229,7 @@ export interface Player {
     curveAccuracy: number;   // Multiplier for curve control (0.5=wild, 1.0=normal, 1.5=precise) - affects how predictably the ball curves
     technique: number;       // Multiplier for short pass curve/placement (0.5=basic, 1.0=normal, 1.5=technical) - high technique = curved short passes that bend to teammate's feet
   };
-  strike?: { time: number; direction: V; foot: FootSide; power: number; inside: boolean };
+  strike?: { time: number; direction: V; foot: FootSide; power: number; inside: boolean; style?: Ball["kickStyle"] };
   jumpY: number;
   turnDebt: number;  // 0-1, turning inertia penalty
   staminaShort: number;  // 0-1, short-term stamina
@@ -294,7 +295,7 @@ export interface Ball {
   spinY: number;     // Top/back spin (rad/s) - positive = topspin, negative = backspin
   spinDecay: number; // Spin decay rate per second
   kickFoot: "L" | "R" | null;  // Which foot kicked the ball (for spin direction)
-  kickStyle: "inside" | "outside" | "instep" | "toe" | null;  // Kick technique
+  kickStyle: "inside" | "outside" | "instep" | "inner" | "rabona" | "toe" | null;  // Kick technique
   // ★ v11.24.0: GK catch/punch tracking
   recentBounceT: number;  // Time since last ground bounce (0 = just bounced, Infinity = never)
   gkPunchedT: number;     // Countdown after GK punch (prevents immediate re-save)

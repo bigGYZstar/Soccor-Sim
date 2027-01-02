@@ -315,7 +315,14 @@ export function mkPlayers(blueFormation: FormationId = "4-4-2", redFormation: Fo
 }
 
 /** ★ v10.1.0: Card data for custom team building */
+export function moveRating(name:string,dribble:number,pass:number){
+  if(/Cherki|Neymar|Ronaldinho|Quaresma|Di María|Di Maria/i.test(name))return 5;
+  const technique=.76*dribble+.24*pass;
+  return technique>=88?4:technique>=78?3:technique>=65?2:1;
+}
+
 export interface CardPlayerData {
+  skillMoves?:number;
   name: string;
   nameEn: string;
   overall: number;
@@ -340,6 +347,8 @@ export function mkCustomPlayers(
   // Helper: map card stats to engine parameters
   // ★ v10.2.0: Deep stat reflection - card stats affect all engine parameters
   function applyCardStats(p: Player, card: CardPlayerData) {
+    p.skillMoves=clamp(Math.round(card.skillMoves??moveRating(card.nameEn,card.stats.dribble,card.stats.pass)),1,5);
+    if(card.foot==="right")p.footParams.dominantFoot="R";
     p.cardName = card.name;
     p.cardNameEn = card.nameEn;
     p.cardOverall = card.overall;
@@ -715,6 +724,29 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   }
 }
 
+// EURO 2012 pass study (Mitschke & Milani, doi:10.1260/1747-9541.9.5.1019).
+// Bias the three main surfaces by range. Rare moves are contextual game tuning.
+export function chooseTechnique(st:State,p:Player,target:V,shot:boolean,loft:boolean,roll:number):NonNullable<Ball["kickStyle"]>{
+  const dir=vnorm(vsub(target,p.pos)),length=vdist(p.pos,target);
+  const skill=p.skillMoves??2, sign=p.footParams.dominantFoot==="R"?1:-1;
+  const angle=-sign*vdot(vperp(p.face),dir);
+  const progress=-p.team*p.pos.x;
+  const pressure=st.pl.some(q=>q.team!==p.team&&participates(st,q)&&vdist(q.pos,p.pos)<1.85);
+  const wide=Math.abs(p.pos.y)>15, cutback=wide&&Math.abs(target.y)+7<Math.abs(p.pos.y);
+  const attack=!p.isGK&&p.role!=="DEF"&&progress>5&&!st.setPieceRestart&&st.ball.owner===p.idx;
+  if(attack&&skill>=4){
+    const wrongSide=-sign*vdot(vperp(p.face),vsub(st.ball.pos,p.pos))<-.035;
+    if(skill===5&&cutback&&progress>24&&wrongSide&&angle<-.32&&!pressure&&
+       vlen(p.vel)<5.5&&length<30&&st.ball.holdT>.38&&roll<.16)return "rabona";
+    if(pressure&&length<11&&(!wide||shot)&&vdot(dir,p.face)>.58&&roll<(skill===5?.26:.12))return "toe";
+    if(length>5&&length<32&&angle>.22&&vdot(dir,p.face)>-.12&&roll<(skill===5?.37:.18))return "outside";
+  }
+  if(shot)return length<14&&roll<.42?"inside":roll>.85?"inner":"instep";
+  if(loft)return roll<.58?"inner":"instep";
+  if(length>17)return roll<.55?"inside":roll<.835?"inner":"instep";
+  return roll<.90?"inside":roll<.975?"inner":"instep";
+}
+
 export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, tgt: V, isLong: boolean = false, customErr?: number) {
   const b = st.ball;
   const kicker = st.pl[kickerIdx];
@@ -727,7 +759,8 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   if (b.owner !== null) b.lastTouchTeam = st.pl[b.owner].team;
   
   // ★ v8.9.0: Choose which foot to use and apply accuracy modifier
-  const usedFoot = chooseFootForAction(kicker, b.pos);
+  const style=chooseTechnique(st,kicker,tgt,shot,isLong,Math.random());
+  const usedFoot = style==="rabona"||style==="outside"?kicker.footParams.dominantFoot:chooseFootForAction(kicker,b.pos);
   const footMod = footAccuracyModifier(kicker, usedFoot, b.pos);
   
   // ★ v7.2: Unified error handling with GK-specific safety
@@ -806,7 +839,8 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   
   // ★ v8.9.0: Reset ball position to the actual foot that kicked it
   const contact = calcFootPositions(kicker.pos, dir);
-  const strikePoint = vadd(usedFoot === "L" ? contact.left : contact.right, vscl(dir, .15));
+  const leftContact=style==="rabona"?usedFoot==="R":usedFoot==="L";
+  const strikePoint=vadd(leftContact?contact.left:contact.right,vscl(dir,style==="rabona"?-.08:.15));
   b.pos = b.owner===kickerIdx ? vmove(b.pos,strikePoint,.28) : strikePoint;
   
   st.trail = { start: kicker.pos, end: finalTarget, shot, longPass: isLong, t: PExt.trailDuration };
@@ -870,23 +904,17 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   
   // ★ v9.4.0: Spin physics - determine kick style and apply spin
   b.kickFoot = usedFoot;
-  // Determine kick style based on context
-  // Short passes: inside foot (most common), Long passes: instep, Shots: instep or outside
-  if (shot) {
-    b.kickStyle = Math.random() < 0.7 ? "instep" : "outside";
-  } else if (isLong) {
-    b.kickStyle = "instep";
-  } else {
-    b.kickStyle = Math.random() < 0.85 ? "inside" : "outside";
-  }
-  
+  b.kickStyle=style;
+  if(style==="toe")b.vel=vscl(b.vel,1.05);
+  if(style==="rabona")b.vel=vscl(b.vel,.92);
+
   // ★ v11.4.0: Calculate side spin based on foot, kick style, and player curve ability
   // Right foot inside kick: ball curves left (spinX < 0)
   // Right foot outside kick: ball curves right (spinX > 0)
   // Left foot inside kick: ball curves right (spinX > 0)
   // Left foot outside kick: ball curves left (spinX < 0)
   const footSign = usedFoot === "R" ? 1 : -1;
-  const styleSign = b.kickStyle === "inside" ? -1 : b.kickStyle === "outside" ? 1 : 0;
+  const styleSign=style==="inside"?-.65:style==="inner"?-1.1:style==="outside"?1.15:style==="rabona"?-.9:0;
   // ★ v11.4.0: Per-player curve power multiplier
   const pCurvePower = kicker.cardMods?.curvePower ?? 1.0;
   const pCurveAccuracy = kicker.cardMods?.curveAccuracy ?? 1.0;
@@ -981,7 +1009,7 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   const kickFoot = usedFoot === "L" ? kicker.leftFoot : kicker.rightFoot;
   const shotPower = shot ? Math.min(finalSpd / 30.0, 1.0) : 0.3; // 0..1 power scale
   kicker.strike = handRelease && !isLong ? undefined : {time: st.time, direction: {...dir}, foot: usedFoot,
-    power: shot ? shotPower : isLong ? .65 : .3, inside: b.kickStyle === "inside"};
+    power: shot ? shotPower : isLong ? .65 : .3, style, inside: style === "inside"};
   const swingDurationMul = shot ? (0.8 + shotPower * 0.8) : 1.0; // Strong shot: up to 1.6x longer
   const swingDistMul = shot ? (0.8 + shotPower * 0.7) : 1.0;     // Strong shot: up to 1.5x wider
   kickFoot.animTimer = PExt.footKickSwingDuration * swingDurationMul;
@@ -1744,7 +1772,12 @@ export function decideHasBall(st: State, idx: number) {
     const nearest=st.pl.filter(q=>q.team!==me.team && participates(st,q))
       .sort((a,c)=>vdist(a.pos,me.pos)-vdist(c.pos,me.pos))[0];
     const away=nearest?vnorm(vsub(me.pos,nearest.pos)):forward;
-    const open=vnorm(vadd(away,vscl(vnorm(vsub(option.target.pos,me.pos)),.6)));
+    // Shield on the free shoulder. Do not walk back down the pitch while scanning.
+    const outlet=vnorm(vsub(option.target.pos,me.pos));
+    const bias=away.y+.5*outlet.y+.28*me.vel.y;
+    const side=Math.abs(me.pos.y)>31?-Math.sign(me.pos.y):
+      Math.abs(bias)>.14?Math.sign(bias):(me.pos.y>0?-1:1);
+    const open=vnorm(v(f*(lane.room>3?.95:.12),side));
     me.act="carry";me.tgt=pitchClamp(vadd(me.pos,vscl(open,1.75)));return;
   }
   if(option && pass>=carry && (b.holdT>=scan || urgent && b.holdT>1.22 || wall && b.holdT>.22)){
@@ -2622,7 +2655,8 @@ function runSetPiece(st: State) {
       ? -cornerSide * inswingIntensity * (0.7 + Math.random() * 0.6)
       : cornerSide * inswingIntensity * 0.5 * (0.5 + Math.random() * 0.5);
     st.ball.spinDecay = 1.2; // Slow decay for full-flight curve
-    st.ball.kickStyle = isInswing ? "inside" : "outside";
+    st.ball.kickStyle = "inner";
+    if(kicker.strike)kicker.strike={...kicker.strike,style:"inner",inside:false};
     
     // Find nearest attacker to cross target for intended receiver
     let bestReceiver = -1;
@@ -2972,7 +3006,7 @@ function receptionTargets(st: State) {
     }
     if(!best || targets.has(best.idx))continue;
     const loose=!b.kickActive||vlen(b.vel)<1.5;
-    if(!loose&&(distance>10||side===receiver?.team))continue;
+    if(!loose&&(distance>10||(side===receiver?.team&&distance>2.1)))continue;
     targets.set(best.idx,meetBall(best,path,b));
   }
   return targets;
@@ -3067,7 +3101,7 @@ function contest(st:State,dt:number){
       (committed || (Math.abs(shift)>.45 && openSide>=1.65))?opposite:left>right?1:-1;
     const square=Math.abs(offset)<.64 && Math.abs(shift)<.85 && Math.abs(closing)<2.2 &&
       vdot(p.face,f)<-.7 && Math.min(left,right)>1.8 && !committed;
-    const scissors=square && owner.footParams.ballControl>=8 && vlen(owner.vel)<3.9 &&
+    const scissors=square && (owner.skillMoves??4)>=4 && owner.footParams.ballControl>=8 && vlen(owner.vel)<3.9 &&
       gap>1.55 && gap<2.7 && exposed<.74 && b.holdT>.38;
     // Keep running if the marker is backing off or has not picked a side.
     if(!scissors && !committed && !crossing &&
@@ -3075,7 +3109,7 @@ function contest(st:State,dt:number){
     if(committed && gap<1.05)return;
     const kind=scissors?"stepover":committed || gap<1.25 || vlen(owner.vel)>6.8?"cut":"feint";
     owner.motion={kind,marker:p.idx,attack:true,t:0,duration:kind==="cut"?.68:.93,dir:f,side};
-    owner.duelRest=4.5;
+    owner.duelRest=6.5-.55*(owner.skillMoves??3);
     st.stats.dribbleAttempts[owner.team===-1?'blue':'red']++;
     const ps=st.stats.playerStats[owner.idx];if(ps)ps.dribbles++;
     logDribbleAttempt(st,owner);
@@ -3819,7 +3853,7 @@ export function update(st: State, dt: number) {
       b.intendedReceiverIdx=null;
     }
     const canIntercept = b.free && b.z < 1.5 && !b.shot && Math.abs(b.pos.x)<P.pitchHalfW+BALL_R; // Ball must be below head height and not a shot
-    if (b.cooldown <= 0 && canIntercept) {
+    if (canIntercept) {
       let closestIdx = -1;
       let minD = Infinity;
       
@@ -3842,7 +3876,12 @@ export function update(st: State, dt: number) {
         // In VFAST, dt=0.90s/frame so players move 8.1m/frame and may overshoot stopped balls
         // Expand radius proportional to player speed * dt to ensure stopped balls are always picked up
         // No expansion - use original intercept radius
-        const expandedR = pInterceptR;
+        // Lock out the releasing player, not a teammate already meeting a low pass.
+        const front=vdot(vsub(b.pos,p.pos),p.face);
+        const playable=vlen(b.vel)<7 && b.z<.42 && front>-.05 && dBody<.96 && !p.isGK;
+        if(b.cooldown>0 && (!playable || p.idx===b.lastKickerIdx ||
+            (!b.kickActive && vlen(b.vel)>7) || (b.kickActive && pitchAge(st)<.055)))continue;
+        const expandedR=playable?Math.max(.96,pInterceptR):pInterceptR;
         // Update if this player is within their intercept radius and closer than current best
         if (d < expandedR && d < minD) {
           minD = d;
@@ -3912,6 +3951,7 @@ export function update(st: State, dt: number) {
         trapDifficulty = Math.min(0.8, Math.max(0, trapDifficulty));
         
         // Trap result: if random < trapDifficulty, bad trap (ball bounces away slightly)
+        if(ballSpeed<3 && b.z<.25)trapDifficulty=0;
         if (Math.random() < trapDifficulty) {
           // ★ v9.15.0: Bad trap - ball bounces away from player
           // Trigger trap animation on the receiving foot
@@ -4403,6 +4443,11 @@ export function update(st: State, dt: number) {
       else if(m.attack && m.kind!=="cut" && u<.34)desiredVel=vscl(vnorm(desired),1.75);
       else if(!m.attack)desiredVel=vscl(m.dir,(m.kind==="slide"?5.8:3.3)*clamp01(1-u*1.85));
     }
+    // Plant before reversing. Preserve a short defensive shuffle, then turn and run.
+    if(!p.isGK && !meet && !m && curSpeed>1.4 &&
+       vdot(desiredVel,p.vel)<-.55*curSpeed*vlen(desiredVel))desiredVel=v(0,0);
+    if(m?.kind==="delay" && vdot(desiredVel,m.dir)<0 && vlen(desiredVel)>2.3)
+      desiredVel=vscl(vnorm(desiredVel),2.3);
     const dv = vsub(desiredVel, p.vel);
     const dvLen = vlen(dv);
     if (dvLen > 0.0001) {
@@ -4424,6 +4469,8 @@ export function update(st: State, dt: number) {
       p.face = {...p.strike.direction};
     } else if(p.isGK) {
       p.face=b.owner===p.idx || vdist(p.pos,b.pos)<.25 ? v(-p.team,0):vnorm(vsub(b.pos,p.pos));
+    } else if(vlen(p.vel)>2.35 && m?.kind==="delay"){
+      p.face=vnorm(p.vel);
     } else if(m && !m.attack){
       p.face=m.dir;
     } else if (meet && vdist(b.pos,p.pos)>.15) {

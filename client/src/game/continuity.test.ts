@@ -1,5 +1,5 @@
 import {it,expect} from "vitest";
-import {mkState,update,doPassTo,decideNoBall,decideHasBall,isOffside} from "./engine";
+import {chooseTechnique,mkState,update,doPassTo,decideNoBall,decideHasBall,isOffside} from "./engine";
 
 function buildUp(){
   const s=mkState(),p=s.pl[6],q=s.pl[9];
@@ -59,4 +59,35 @@ it("carries into space instead of automatically returning the ball",()=>{
   expect(p.act).toBe("carry");
   expect(p.tgt.x>p.pos.x+4).toBe(true);
   expect(s.ball.owner).toBe(6);
+});
+it("lets a nearby player meet a low loose ball during the previous touch cooldown",()=>{
+  const s=buildUp(),p=s.pl[6];
+  Object.assign(s.ball,{pos:{x:-17.3,y:3},free:true,owner:null,cooldown:.14,lastKickerIdx:9,
+    kickActive:false,vel:{x:-1,y:0},z:0,vz:0,shot:false});
+  update(s,1/540);
+  expect(s.ball.owner).toBe(p.idx);
+});
+it("shields across the pitch when a marker closes from the front",()=>{
+  const s=buildUp(),p=s.pl[6];
+  s.pl[12].pos={x:-16,y:3};
+  s.pl[9].pos={x:-18,y:14};
+  decideHasBall(s,6);
+  expect(p.tgt.x>=p.pos.x).toBe(true);
+  expect(Math.abs(p.tgt.y-p.pos.y)>1).toBe(true);
+});
+it("reserves crossed-leg finishes for a skilled attacker with a free inside lane",()=>{
+  const s=buildUp(),p=s.pl[6];
+  Object.assign(p,{pos:{x:32,y:-20},face:{x:1,y:0},skillMoves:5,role:"MID"});
+  p.footParams.dominantFoot="R";
+  s.ball.pos={x:32.3,y:-19.82};
+  const aim={x:40,y:-4};
+  expect(chooseTechnique(s,p,aim,false,true,.05)).toBe("rabona");
+  p.skillMoves=3;
+  expect(chooseTechnique(s,p,aim,false,true,.05)).toBe("inner");
+  p.skillMoves=5;
+  s.pl[12].pos={x:33,y:-20};
+  expect(chooseTechnique(s,p,aim,false,true,.05)).toBe("inner");
+  p.pos.y=0;s.pl[12].pos.y=0;
+  expect(chooseTechnique(s,p,{x:39,y:0},true,false,.05)).toBe("toe");
+  expect(chooseTechnique(s,p,{x:44,y:-8},false,false,.05)).toBe("outside");
 });

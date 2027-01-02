@@ -1,15 +1,24 @@
-import {ALL_PLAYERS} from '../lib/cardData';
+import {ALL_PLAYERS as basePlayers} from '../lib/cardData';
+import {moveRating} from './engine';
+
+// Match-specific ratings. Leave saved lineups and the card collection intact.
+const cherki={id:160062,name:'R. Cherki',nameJa:'シェルキ',position:'MF',team:'',country:'France',
+  overall:88,rarity:'SR',positionDetail:{foot:'both'},skillMoves:5,
+  stats:{speed:82,shoot:83,pass:91,dribble:95,defense:39,physical:69}};
+export const ALL_PLAYERS=[...basePlayers,cherki].map(p=>({...p,
+  skillMoves:p.skillMoves??moveRating(p.name,p.stats.dribble,p.stats.pass)}));
 
 export const squads=[[22,48,19,50,44,177,18,38,45,14,1],[23,7,32,49,15,28,21,6,176,2,17]];
 export function cards(ids){
   return ids.map(id=>{
     const p=ALL_PLAYERS.find(c=>c.id===id);
     return {name:p.nameJa,nameEn:p.name,position:p.position,overall:p.overall,rarity:p.rarity,
-      stats:p.stats,foot:p.positionDetail?.foot};
+      stats:p.stats,skillMoves:p.skillMoves,foot:p.positionDetail?.foot};
   });
 }
 // Pixel art presets: complexion, haircut, hair colour, beard, brow, part.
 const looks={
+  160062:[1,3,0,1,1,1],
   3:[4,0,0,0,1,0],4:[2,3,0,0,1,1],5:[3,6,0,0,0,1],8:[0,2,1,0,0,1],
   9:[3,6,0,1,1,0],10:[0,3,2,0,1,0],11:[2,0,0,0,1,0],12:[1,1,0,1,1,0],
   13:[0,7,1,1,0,0],16:[3,0,0,0,1,1],20:[2,3,2,1,1,0],24:[0,2,1,1,0,1],
