@@ -626,6 +626,8 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
     
     if (countable && (ball.kickKind === "PASS" || ball.kickKind === "LONG")) {
       const sameTeam = (newOwnerTeam === ball.kickTeam);
+      if(sameTeam&&ball.progressive&&st.stats.playerStats[ball.lastKickerIdx])
+        st.stats.playerStats[ball.lastKickerIdx].progPassSuccess++;
       const toIntended = (idx === ball.intendedReceiverIdx);
       
       if (ball.kickKind === "PASS") {
@@ -634,11 +636,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
           // ★ v10.2.0: Per-player pass success
           if (ball.lastKickerIdx >= 0 && st.stats.playerStats[ball.lastKickerIdx]) {
             st.stats.playerStats[ball.lastKickerIdx].passSuccess++;
-            // ★ v10.4.0: Progressive pass success tracking
-            if ((ball as any)._progPasserIdx === ball.lastKickerIdx) {
-              st.stats.playerStats[ball.lastKickerIdx].progPassSuccess++;
-              (ball as any)._progPasserIdx = undefined;
-            }
+
           }
           if (toIntended) {
             st.stats.passToIntended[team]++;
@@ -702,6 +700,7 @@ export function give(ball: Ball, idx: number, pl: Player[], st: State, reason: "
   if(ball.owner!==null && pl[ball.owner].motion?.attack)pl[ball.owner].motion=undefined;
   pl[idx].reception=undefined;
   pl[idx].breakout=undefined;pl[idx].passAndMoveTimer=0;
+  ball.rollTime=0;
   ball.owner = idx; ball.free = false; ball.shot = false;
   // Preserve the actual first touch, then settle toward a foot over several ticks.
   if(reason==="setpiece" || vdist(ball.pos,pl[idx].pos)>1.6)ball.pos={...pl[idx].pos};
@@ -853,6 +852,10 @@ export function kick(st: State, kickerIdx: number, spd: number, shot: boolean, t
   else b.lastKickType = "PASS";
   
   // v8.8.3: Kick event tracking for accurate statistics
+  b.rollTime=0;
+  b.throughBall=false;
+  b.progressive=!shot&&progressive(kicker.pos,finalTarget,kicker.team);
+  if(b.progressive&&st.stats.playerStats[kickerIdx])st.stats.playerStats[kickerIdx].progPasses++;
   b.kickSeq++;
   b.kickKind = shot ? "SHOT" : isLong ? "LONG" : "PASS";
   b.kickTeam = kicker.team;
@@ -1193,18 +1196,45 @@ function passingLane(st:State,p:Player,target:V){
   return {length,clearance,space};
 }
 
+export function progressive(from:V,to:V,team:number){
+  const goal=v(-team*P.pitchHalfW,0);
+  const threshold=from.x*team<=0?10:to.x*team<=0?15:30;
+  return vdist(from,goal)-vdist(to,goal)>=threshold;
+}
+
+// Lead a runner beyond the line only when the runner can win the race.
+function splitLane(st:State,p:Player,q:Player,line:number){
+  const f=-p.team,forward=q.vel.x*f;
+  if(q.isGK||q.role==="DEF"||forward<3.82||f*q.pos.x<line-9||
+    f*(q.pos.x-p.pos.x)<3||f*p.pos.x<0)return;
+  const run=vnorm(q.vel),length=vdist(p.pos,q.pos);
+  const lead=clamp((forward+1.5)*length/15,3.6,8);
+  const target=vadd(q.pos,vscl(run,lead));
+  if(target.x*f<line+1.5||target.x*f>48||Math.abs(target.y)>30)return;
+  const lane=passingLane(st,p,target);
+  if(lane.length>30||lane.clearance<1.28||lane.space<2)return;
+  const eta=lead/Math.min(7.6,vlen(q.vel)+1.6);
+  for(const d of st.pl){
+    if(d.team===p.team||!participates(st,d))continue;
+    const drift=vadd(d.pos,vscl(d.vel,.32));
+    if(vdist(drift,target)<(d.isGK?6:5)*Math.max(.1,eta-.35)+.55)return;
+  }
+  return target;
+}
+
 function passOption(st:State,p:Player,onlyAir=false,relaxed=false){
-  let best:{target:Player;air:boolean;value:number}|undefined;
+  let best:{target:Player;air:boolean;value:number;split?:V}|undefined;
   const f=-p.team,line=defenceLine(st,p.team),pressure=runningLane(st,p).near;
   for(const q of st.pl){
     if(q===p||q.team!==p.team||!participates(st,q)||!canRecycle(st,p,q))continue;
     if(f*q.pos.x>Math.max(line,f*p.pos.x)+PExt.offsideMargin)continue;
-    const to=leadPoint(p,q),gain=f*(to.x-p.pos.x);
+    const split=onlyAir||st.ball.holdT<.62?undefined:splitLane(st,p,q,line);
+    const to=split??leadPoint(p,q),gain=f*(to.x-p.pos.x);
     const {length,clearance,space}=passingLane(st,p,to);
     if(length<4||length>45||space<.95)continue;
     const switchPlay=p.pos.y*q.pos.y<0 && Math.abs(to.y-p.pos.y)>27;
     const cross=f*p.pos.x>31&&Math.abs(p.pos.y)>14&&f*to.x>34&&Math.abs(to.y)<11;
-    const air=onlyAir||length>28||clearance<.94;
+    const air=onlyAir||(!split&&length>28)||clearance<.94;
     if(air && (length<15 || gain<0&&!cross&&!switchPlay ||
       (!onlyAir&&!cross&&!switchPlay&&space<4.5)))continue;
     const next=runningLane(st,q);
@@ -1228,7 +1258,9 @@ function passOption(st:State,p:Player,onlyAir=false,relaxed=false){
     if(switchPlay&&space>5)value+=4;
     if(q.wantsBall&&gain>2)value+=1.6;
     if(/De Bruyne|Modri/.test(p.cardNameEn??"")&&gain>6)value+=1.6;
-    if(!best||value>best.value)best={target:q,air,value};
+    if(progressive(p.pos,to,p.team))value+=2;
+    if(split)value+=5.5;
+    if(!best||value>best.value)best={target:q,air,value,split};
   }
   return best && (relaxed||best.value>1)?best:undefined;
 }
@@ -1258,12 +1290,12 @@ function supportAfterPass(st:State,p:Player,q:Player){
   p.tgt=p.passAndMoveTarget;p.act="move";p.wantsBall=true;
 }
 
-export function doPassTo(st: State, idx: number, targetIdx: number) {
+export function doPassTo(st: State, idx: number, targetIdx: number, split?:V) {
   const me = st.pl[idx];
   const tm = st.pl[targetIdx];
-  const tp=leadPoint(me,tm);
+  const tp=split??leadPoint(me,tm);
   const passDist=vdist(me.pos,tm.pos);
-  if(passDist>28){doLongPassTo(st,idx,targetIdx);return}
+  if(!split&&passDist>28){doLongPassTo(st,idx,targetIdx);return}
 
   // ★ v10.2.0: Per-player pass accuracy
   const pPassAcc2 = PExt.passAccuracy * (me.cardMods?.passAccuracy ?? 1.0);
@@ -1286,8 +1318,9 @@ export function doPassTo(st: State, idx: number, targetIdx: number) {
   
   // ★ v9.8.0: Physics-based pass speed calculation
   const targetDist = vdist(me.pos, tp);
-  const passSpd=clamp(6.5+targetDist*.49,9,22);
+  const passSpd=split?clamp(targetDist/Math.max(.7,vdist(tm.pos,tp)/(vlen(tm.vel)+1.6)) + .21*targetDist,11,23):clamp(6.5+targetDist*.49,9,22);
   kick(st, idx, passSpd, false, tp, false, baseErr);
+  st.ball.throughBall=!!split;
   
   supportAfterPass(st,me,tm);
   // v8.8.2: Track pass attempt
@@ -1296,14 +1329,7 @@ export function doPassTo(st: State, idx: number, targetIdx: number) {
   // ★ v10.2.0: Per-player pass tracking
   if (st.stats.playerStats[me.idx]) {
     st.stats.playerStats[me.idx].passes++;
-    // ★ v10.4.0: Progressive pass tracking (forward pass advancing >10m toward opponent goal)
-    const attackDir2 = -me.team;
-    const progressDist = (tm.pos.x - me.pos.x) * attackDir2;
-    if (progressDist > 10.0) {
-      st.stats.playerStats[me.idx].progPasses++;
-      // Mark ball for progressive pass success tracking
-      (st.ball as any)._progPasserIdx = me.idx;
-    }
+
   }
   
   // ★ v9.15.0: Action log with foot info
@@ -1727,11 +1753,14 @@ export function decideHasBall(st: State, idx: number) {
   const wide=y>16,runner=/Henry|Mitoma|Saka|Vinícius|Kubo|Messi/.test(name);
   const control=me.footParams.ballControl/10;
   const forward=v(f,0);
+  if(vdist(b.pos,me.pos)>1.03 && me.act==="carry"){
+    me.tgt=vadd(b.pos,vscl(b.vel,.2));me.dt=.045;return;
+  }
   const option=passOption(st,me);
   // Preserve the escape direction after the plant unless a covering defender
   // cuts it off. The opponent just beaten may still be close behind.
   const exit=me.breakout;
-  if(exit && b.holdT<exit.until && x<48){
+  if(exit && b.holdT<exit.until && x<46 && goal>16 && y<30){
     const to=pitchClamp(vadd(me.pos,vscl(exit.dir,5)));
     const path=passingLane(st,me,to);
     if(path.clearance>1.03 && path.space>1.4 && path.length>3){
@@ -1764,9 +1793,14 @@ export function decideHasBall(st: State, idx: number) {
   const wall=option && option.target.passAndMoveTimer>0 && option.value>15 && gain>4 && !free;
   const build=x<12 && !wall && me.role!=="FWD";
   const through=gain>8 && option && option.value>16 && !free;
-  const scan=urgent?1.25:wall?.52:through?2.1:lane.near<2?2.45:build?4.1:3.25;
+  const scan=urgent?1.25:wall?.68:through?2.3:lane.near<2?2.7:build?4.5:3.65;
   const pass=(option?.value??-Infinity)-(b.holdT<scan?15:0);
-  if((shot>Math.max(option?.value??-Infinity,carry,7) || (goal<7.5 && angle>.65 && !blocked)) && (vdot(me.face,toGoal)>.35 || goal<4)){
+  const clearFinish=!blocked&&goal<12.5&&angle>.55;
+  const closeFinish=goal<7.5&&angle>.48;
+  if((clearFinish||closeFinish)&&vdot(me.face,toGoal)<.18&&goal>4){
+    me.act="carry";me.tgt=vadd(me.pos,vscl(toGoal,1.2));me.dt=.07;return;
+  }
+  if((clearFinish||closeFinish||shot>Math.max(option?.value??-Infinity,carry,7) || (goal<7.5 && angle>.65 && !blocked)) && (vdot(me.face,toGoal)>=.18 || goal<4)){
     const keeper=st.pl.find(q=>q.isGK&&q.team!==me.team);
     const far=(keeper?.pos.y??me.pos.y)>0?-1:1;
     const balance=vdot(me.face,vnorm(vsub(gc,me.pos)));
@@ -1775,6 +1809,17 @@ export function decideHasBall(st: State, idx: number) {
     const power=clamp(.53+.021*goal+.08*balance-.06*Math.max(0,2-lane.near),.52,1);
     kick(st,idx,PExt.shotSpeed*power,true,v(gc.x,far*1.28+rng(-spread,spread)));
     return;
+  }
+  if(option?.split&&option.value>16.2){
+    doPassTo(st,idx,option.target.idx,option.split);return;
+  }
+  if(x>46||y>30.5){
+    if(option&&option.value>5&&b.holdT>.32){
+      if(option.air)doLongPassTo(st,idx,option.target.idx);
+      else doPassTo(st,idx,option.target.idx,option.split);
+      return;
+    }
+    me.act="carry";me.tgt=v(f*Math.min(44,x+4),me.pos.y*.57);return;
   }
   if(!free && !draw && !urgent && b.holdT<scan && option && !wall){
     const nearest=st.pl.filter(q=>q.team!==me.team && participates(st,q))
@@ -1790,11 +1835,11 @@ export function decideHasBall(st: State, idx: number) {
   }
   if(option && pass>=carry && (b.holdT>=scan || urgent && b.holdT>1.22 || wall && b.holdT>.22)){
     if(option.air)doLongPassTo(st,idx,option.target.idx);
-    else doPassTo(st,idx,option.target.idx);
+    else doPassTo(st,idx,option.target.idx,option.split);
     return;
   }
   const inward=wide && x>24 && !/Mitoma/.test(name) ? -.45*Math.sign(me.pos.y):0;
-  let dir=vnorm(v(f,inward));
+  let dir=x>31?toGoal:vnorm(v(f,inward));
   if(!free&&!draw&&lane.room<4){
     const lateral=vperp(forward);
     let best=-Infinity;
@@ -1856,6 +1901,9 @@ export function decideNoBall(st:State,idx:number){
         tx=flank?45:42;ty=flank?side*4:side*6;
       }else if(!behind&&flank&&x<25){tx=x+8;ty=side*6+y*.28}
     }
+    if(p.role==="FWD"&&x>0&&x<34&&flank&&limit-x<24&&limit-x>4){
+      tx=limit;ty=side*6+y*.23;
+    }
     let goal=v(f*clamp(tx,-44,Math.min(48,limit)),clamp(ty,-31,31));
     // Move out of a teammate's shadow without swapping flanks.
     for(const q of st.pl){
@@ -1876,9 +1924,9 @@ export function decideNoBall(st:State,idx:number){
     p.tgt=pitchClamp(vadd(vadd(ball,vscl(anchor.vel,.2)),vscl(goalSide,x>8?2.1:x>-18?1.55:1.18)));
     return;
   }
-  if(rank===1 && x<-25 && dist<16){
+  if(rank===1 && x< -9 && dist<21){
     // Protect the direct route to goal instead of following the first presser wide.
-    const depth=clamp(vdist(ball,ownGoal)*.22,1.8,4.5);
+    const depth=clamp(vdist(ball,ownGoal)*.25,2.4,7);
     p.tgt=pitchClamp(vadd(ball,vscl(goalSide,depth)));
     return;
   }
@@ -3069,6 +3117,17 @@ function contest(st:State,dt:number){
   const p=closest,goal=v(p.team*PExt.pitchHalfW,0),toward=vnorm(vsub(goal,owner.pos));
   const goalSide=vdot(vsub(p.pos,owner.pos),toward);
   const exposed=vdist(owner.pos,b.pos);
+  // A knock-on is not protected possession. Defenders can meet the rolling
+  // ball before the runner reaches it, even while jockeying.
+  if(b.rollTime&&exposed>.96){
+    const first=active.find(q=>q.team!==owner.team&&vdist(q.pos,b.pos)<.84&&
+      vdot(q.face,vsub(b.pos,q.pos))>-.28);
+    if(first){
+      give(b,first.idx,st.pl,st);
+      first.motion=undefined;first.dt=0;
+      return;
+    }
+  }
   if(!p.motion && goalSide>-.35 && gap<5.4){
     const intercept=vadd(b.pos,vscl(owner.vel,.14));
     const dir=vnorm(vsub(intercept,p.pos)),side=vdot(vperp(dir),vsub(b.pos,p.pos))>0?1:-1;
@@ -4294,7 +4353,25 @@ export function update(st: State, dt: number) {
           touch=vadd(owner.pos,vadd(vscl(m.dir,.36+pushDist*.54),vscl(vperp(m.dir),
             m.side*(cross*.56-(m.kind==="feint"?.22:0)*(1-cross))*(1-clamp01((u-.67)*3)))));
         }
-        b.pos=vmove(b.pos,touch,(vlen(owner.vel)+4.5)*dt);
+        const pace=vlen(owner.vel),axis=vnorm(owner.vel);
+        const space=Math.min(P.pitchHalfW-Math.abs(owner.pos.x),P.pitchHalfH-Math.abs(owner.pos.y));
+        if(!b.rollTime&&pace>4.4&&!m&&space>5&&vdist(owner.pos,b.pos)<.85&&
+          vdot(axis,vsub(owner.tgt,owner.pos))>3.2&&runningLane(st,owner).room>3){
+          // A touch launches the ball. The runner closes the gap as it slows.
+          b.rollTime=clamp(.68+.07*(pace-4.4),.68,.93);
+          b.vel=vscl(axis,Math.max(pace,Math.min(pace+1.5,7.6))+4.4+(1-controlNorm)*1.2);
+          owner.dribbleTouchPhase=-Math.PI/2;
+        }
+        if(b.rollTime){
+          b.pos=vadd(b.pos,vscl(b.vel,dt));
+          b.vel=vscl(b.vel,Math.exp(-1.46*dt));
+          b.rollTime=Math.max(0,b.rollTime-dt);
+          if(vdot(vsub(b.pos,owner.pos),axis)<.53 && vdot(b.vel,axis)<pace)b.rollTime=0;
+          if(vdist(owner.pos,b.pos)>2.65){
+            b.free=true;b.owner=null;b.kickActive=false;b.rollTime=0;b.cooldown=0;
+            return;
+          }
+        }else b.pos=vmove(b.pos,touch,(vlen(owner.vel)+4.5)*dt);
         
         // ★ v8.9.1: Animate dribbling foot (swing forward during touch)
         const footSwing = touchT * PExt.dribbleTouchFootSwing;
@@ -4325,7 +4402,7 @@ export function update(st: State, dt: number) {
       // ★ v8.7.1: Track hold time for safety valve
       if(!holding(owner)&&!settling){
         b.z=Math.max(0,b.z-8*dt);
-        b.vel={...owner.vel};
+        if(!b.rollTime)b.vel={...owner.vel};
       }
       b.holdT += dt;
       
@@ -4394,6 +4471,19 @@ export function update(st: State, dt: number) {
         return;
       }
       
+      if(PExt.outEnabled&&Math.abs(b.pos.y)>=P.pitchHalfH+BALL_R){
+        st.stats.throwIns++;
+        stopForSetPiece(st,"THROWIN",-owner.team,v(clamp(b.pos.x,-52,52),Math.sign(b.pos.y)*(P.pitchHalfH-PExt.throwInInset)));
+        return;
+      }
+      if(PExt.outEnabled&&Math.abs(b.pos.x)>=P.pitchHalfW+BALL_R){
+        const end=Math.sign(b.pos.x);
+        if(end===owner.team){
+          st.stats.corners++;
+          stopForSetPiece(st,"CORNER",-end,v(end*(P.pitchHalfW-PExt.cornerInset),Math.sign(b.pos.y)*(P.pitchHalfH-PExt.cornerInset)));
+        }else stopForSetPiece(st,"GOALKICK",end,v(end*PExt.goalKickX,0));
+        return;
+      }
       // v8.8.2: Track possession frames
       const ownerTeam = st.pl[b.owner].team === -1 ? 'blue' : 'red';
       st.stats.possessionFrames[ownerTeam]++;
@@ -4464,7 +4554,7 @@ export function update(st: State, dt: number) {
     }
     if(p.isGK)maxSpeed=Math.min(maxSpeed,6.4);
     if (p.act === "dribble") maxSpeed = P.dribbleSpeed * dribMod;
-    if (p.act === "carry") maxSpeed = P.dribbleSpeed * dribMod * 1.2;
+    if (p.act === "carry") maxSpeed = P.dribbleSpeed * dribMod * 1.04;
     if(p.idx===b.owner && !p.isGK && dist<2.5)maxSpeed=Math.min(2.5,maxSpeed);
     
     // 1) Short-term stamina update
@@ -4503,7 +4593,7 @@ export function update(st: State, dt: number) {
     maxSpeedEff *= (1 - p.turnDebt * turnMaxPenalty);
     
     // 4) Acceleration and velocity update
-    const acc = (p.idx===b.owner && p.act==="carry" && dist>3.5 ? 9.6 : 8.0) * accFactor;
+    const acc = (p.idx===b.owner && p.act==="carry" && dist>3.5 ? 7.3 : 8.0) * accFactor;
     
     let desiredVel = v(0, 0);
     if (dist > 0.01) {

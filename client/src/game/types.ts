@@ -129,7 +129,7 @@ export type MatchStats = {
     saves: number;
     playerIdx: number;
     // ★ v10.4.0: Progressive pass tracking
-    progPasses: number;       // Forward passes that advance >10m toward opponent goal
+    progPasses: number;       // Goal distance reduced by 30, 15 or 10 m by zone
     progPassSuccess: number;  // Successful progressive passes
     longPasses: number;       // Long pass attempts
     longPassSuccess: number;  // Successful long passes
@@ -284,6 +284,9 @@ export interface Ball {
   holdT0: number;  // v8.7.4: Time when owner acquired (for progress check)
   phaseBBlockedPassStreak: number;  // v8.7.5: Consecutive blocked passes in Phase B
   // v8.8.3: Kick event tracking for accurate statistics
+  rollTime?: number;
+  progressive?: boolean;
+  throughBall?: boolean;
   kickSeq: number;  // Sequential kick ID
   kickKind: "PASS" | "LONG" | "SHOT" | "DRIBBLE_LOST" | null;  // Type of current kick
   kickTeam: number;  // Team that kicked (-1, 0, 1)

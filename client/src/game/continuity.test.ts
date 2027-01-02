@@ -91,3 +91,34 @@ it("reserves crossed-leg finishes for a skilled attacker with a free inside lane
   expect(chooseTechnique(s,p,{x:39,y:0},true,false,.05)).toBe("toe");
   expect(chooseTechnique(s,p,{x:44,y:-8},false,false,.05)).toBe("outside");
 });
+
+it("shoots from an open central position instead of extending a sprint",()=>{
+  const s=buildUp(),p=s.pl[6];
+  p.pos={x:41,y:1};p.vel={x:6,y:0};
+  s.ball.pos={x:41.4,y:1};
+  decideHasBall(s,6);
+  expect(s.ball.shot).toBe(true);
+});
+it("leads an onside runner past the second last defender",()=>{
+  const s=buildUp(),p=s.pl[6],q=s.pl[9];
+  p.pos={x:12,y:2};s.ball.pos={x:12.3,y:2};
+  q.pos={x:27,y:2};q.vel={x:6,y:0};q.tgt={x:28,y:2};
+  s.pl[11].pos={x:51,y:0};s.pl[12].pos={x:29,y:10};
+  decideHasBall(s,6);
+  expect(s.ball.throughBall).toBe(true);
+  expect(s.trail!.end.x>29).toBe(true);
+});
+it("allows the sprint touch to travel ahead before the next stride",()=>{
+  const s=buildUp(),p=s.pl[6];
+  Object.assign(p,{vel:{x:7,y:0},tgt:{x:-8,y:3},act:"carry",dt:1});
+  for(let i=0;i<21;i++)update(s,1/540);
+  expect(s.ball.pos.x-p.pos.x>1).toBe(true);
+});
+it("awards the opposition a throw when a controlled ball leaves the pitch",()=>{
+  const s=buildUp(),p=s.pl[6];
+  Object.assign(p,{pos:{x:-18,y:34},act:"carry",dt:1});
+  s.ball.pos={x:-18,y:34.35};
+  update(s,1/540);
+  expect(s.setPieceRestart?.kind).toBe("THROWIN");
+  expect(s.setPieceRestart?.team).toBe(-p.team);
+});
