@@ -34,6 +34,11 @@ export function createBroadcast(update){
     const held=b.owner!=null&&s.pl[b.owner].isGK;
     const dead=!!s.setPieceRestart;
     if(!dead||goal)recent.push(snapshot(s));
+    else if(s.lineExit?.time===s.time&&recent.length){
+      // The live ball has already moved to the restart spot. Keep the actual crossing.
+      const prev=recent.at(-1);
+      recent.push({...prev,time:s.time,ball:{...prev.ball,pos:s.lineExit.pos,z:s.lineExit.z}});
+    }
     while(recent.length&&(s.time-recent[0].time)*22.5>4)recent.shift();
     if(!goal&&(!shot||(!dead&&!held&&age<1.6&&(b.shot||age<.7))))return;
     const end=recent.at(-1);
@@ -49,7 +54,9 @@ export function createBroadcast(update){
     const wait=goal?2:held?.85:.55;
     const lead=Math.max(0,before-.28);
     const duration=wait+lead/.9+(before-lead+after)/.4+(goal?1.25:.6);
-    clip={frames,side,name,goal,wait,duration,lead,before,after,who};
+    const result=goal?'GOAL!':held?'セーブ':s.setPieceRestart?.kind==='GOALKICK'?'枠外・ゴールキック':
+      s.setPieceRestart?.kind==='CORNER'?'コーナーキック':'シュート';
+    clip={frames,side,name,goal,wait,duration,lead,before,after,who,result};
     shot=null;
     if(goal||held||dead)play(true);
     if(goal||dead)recent=[];
@@ -80,7 +87,7 @@ export function createBroadcast(update){
       const hit=frames.find(f=>f.pl[who].strike?.time>=src.time);
       if(hit)pl[who]={...pl[who],strike:hit.pl[who].strike};
     }
-    const label=t<0?(goal&&liveTail>=0?'GOAL!':'シュート'):(moment<lead?'REPLAY':'REPLAY  0.4×');
+    const label=t<0?(liveTail>=0?clip.result:'シュート'):(tail>0?clip.result:moment<lead?'REPLAY':'REPLAY  0.4×');
     return {...s,...src,pl,ball,highlight:{side,celebrate:goal?who:-1,lift:Math.min(1,tail*2),replay:t>=0,label:label+'  '+name,progress:Math.max(0,t/(clip.duration-wait))}};
   }
   return {

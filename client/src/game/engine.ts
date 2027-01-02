@@ -556,6 +556,44 @@ export function atkFactor(st: State, team: number): number {
   return 0.5 + getAtkLevel(st, team) * 0.05;
 }
 
+function afterGoal(st:State,conceding:number){
+  st.setPieceRestart=null;
+  st.whistle=undefined;
+  st.paused=false;
+  st.kickoffReady=false;
+  st.koSide=conceding;
+  st.goalHold=2;
+}
+
+// Sweep the ball against both posts and the bar before deciding goal or out.
+// The inside faces are 3.66 m from centre and 2.44 m above the turf.
+function hitFrame(b:Ball,z0:number){
+  const side=Math.sign(b.pos.x),x0=side*b.prevPos.x-P.pitchHalfW;
+  const dx=side*(b.pos.x-b.prevPos.x), r=BALL_R+.06;
+  if(dx<=0||x0>0||x0+dx < -r)return;
+  const dy=b.pos.y-b.prevPos.y,dz=b.z-z0;
+  let first=2,nx=0,ny=0,nz=0;
+  for(const post of [-1,1,0]){
+    const a=post?b.prevPos.y-post*(P.goalHalfH+.06):z0+BALL_R-(BAR+.06);
+    const d=post?dy:dz, A=dx*dx+d*d,B=x0*dx+a*d,C=x0*x0+a*a-r*r;
+    const disc=B*B-A*C;
+    if(disc<=0||B>=0)continue;
+    const t=Math.max(0,(-B-Math.sqrt(disc))/A);
+    if(t>1||t>=first)continue;
+    if(post?z0+BALL_R+t*dz>BAR+.06:Math.abs(b.prevPos.y+t*dy)>P.goalHalfH+.06)continue;
+    first=t;
+    const length=Math.hypot(x0+t*dx,a+t*d)||1;
+    nx=side*(x0+t*dx)/length;
+    ny=post?(a+t*d)/length:0;nz=post?0:(a+t*d)/length;
+  }
+  if(first>1)return;
+  const impulse=1.68*Math.min(0,b.vel.x*nx+b.vel.y*ny+b.vz*nz);
+  b.pos=vlerp(b.prevPos,b.pos,first);
+  b.z=Math.max(0,z0+first*dz);
+  b.vel=v(b.vel.x-impulse*nx,b.vel.y-impulse*ny);
+  b.vz-=impulse*nz;
+}
+
 export function checkGoal(pos: V,z=0): number {
   if(Math.abs(pos.y)+BALL_R>P.goalHalfH || z+2*BALL_R>BAR)return 0;
   return Math.abs(pos.x)>=P.pitchHalfW+BALL_R?Math.sign(pos.x):0;
@@ -1923,6 +1961,10 @@ function separate(st:State){
 
 export function doKickOff(st: State, side?: number) {
   st.goalHold=0;
+  st.setPieceRestart=null;
+  st.paused=false;
+  st.pauseT=0;
+  st.ball.lastTouchTeam=side??st.koSide;
   if(st.screenEffect.type==="goal")st.screenEffect.timer=0;
   st.whistle=undefined;
   for(const p of st.pl){p.motion=undefined;p.breakout=undefined;p.passAndMoveTimer=0;p.duelRest=0;p.arm=undefined;p.grip=0}
@@ -2011,13 +2053,13 @@ export function doKickOff(st: State, side?: number) {
   if (taker1Idx !== -1) {
     st.ball.owner = taker1Idx;
     st.ball.free = false;
-    st.pl[taker1Idx].pos = v(-st.koSide * 0.3, 0);
+    st.pl[taker1Idx].pos = v(st.koSide * 0.3, 0);
     st.pl[taker1Idx].face = v(-st.koSide, 0);
   }
   
   // Taker 2: partner standing nearby (on own side of center)
   if (taker2Idx !== -1) {
-    st.pl[taker2Idx].pos = v(-st.koSide * 2.0, st.pl[taker2Idx].home.y > 0 ? 2.0 : -2.0);
+    st.pl[taker2Idx].pos = v(st.koSide * 2.0, st.pl[taker2Idx].home.y > 0 ? 2.0 : -2.0);
     st.pl[taker2Idx].face = v(-st.koSide, 0);
   }
   
@@ -3694,7 +3736,7 @@ export function update(st: State, dt: number) {
     // ★ v11.29.0: SHOT DEFLECTION by outfield defenders
     // When a shot passes through a defender's body area, deflect it (change direction)
     // This simulates real soccer: defenders block shots with their bodies
-    if (b.shot && b.free && b.cooldown <= 0 && b.z < 1.8) {
+    if (Math.abs(b.pos.x)<P.pitchHalfW+BALL_R && b.shot && b.free && b.cooldown <= 0 && b.z < 1.8) {
       for (let i = 0; i < st.pl.length; i++) {
         // ★ scenario mode: skip inactive players from shot deflection
         if (st.scenarioActiveIdxs != null && !st.scenarioActiveIdxs.has(i)) continue;
@@ -3715,25 +3757,12 @@ export function update(st: State, dt: number) {
             // HANDBALL - award FK to attacking team
             const attackTeam = b.lastTouchTeam;
             const fkPos = { ...dp.pos };
-            // FK is not yet supported as a SetPieceKind; use GOALKICK as closest equivalent
-            // (attacking team restarts from foul position)
-            const fkTakerIdx = st.pl.findIndex(p => p.team === attackTeam && !p.isGK);
-            st.setPieceRestart = {
-              kind: "GOALKICK" as any,
-              team: attackTeam,
-              pos: fkPos,
-              phase: "walk",
-              timer: 0,
-              takerIdx: fkTakerIdx >= 0 ? fkTakerIdx : 0,
-              targetPos: v(0, 0),
-              positioned: false,
-              throwArmAngle: 0,
-              kickRunProgress: 0,
-              logEmitted: false,
-              fwdWaitTimer: 0,
-            };
-            b.free = true; b.owner = null; b.shot = false;
-            b.vel = v(0, 0); b.pos = fkPos;
+            // Award a local restart. A goal already across the line takes precedence.
+            const taker=nearestOutfield(st,fkPos,attackTeam);
+            if(taker<0)continue;
+            st.whistle={left:2.6,taker,spot:fkPos};
+            b.free=b.shot=b.kickActive=false;b.owner=taker;
+            b.vel=v(0,0);b.pos=fkPos;b.z=b.vz=0;
             const dpName = dp.cardName ?? `#${dp.num}`;
             const teamStr = attackTeam === -1 ? "Blue" : "Red";
             emitLog(st, { time: st.time, team: dp.team, playerNum: dp.num, playerRole: dp.role, action: "foul" as any, detail: `ハンド！${dpName}の手に当たる！${teamStr}にFK。`, success: false, excitement: 1 });
@@ -3780,7 +3809,9 @@ export function update(st: State, dt: number) {
     // ★ v8.9.0: Use foot distance for interception (closer foot counts)
     // ★ v9.4.0: Airborne balls (z > 1.5m) cannot be intercepted on the ground
     // ★ v11.32.1: Shot balls are handled by GK save logic only (not interception)
+    if(st.whistle)return;
     keeperContact(st,previousZ);
+    if(b.free)hitFrame(b,previousZ);
     // A shot that has rolled to walking pace is a loose ball again.
     if (b.shot && b.z === 0 && b.vz === 0 && vlen(b.vel)<1.5) {
       b.shot=false;
@@ -3958,8 +3989,13 @@ export function update(st: State, dt: number) {
     const crossed=Math.abs(b.pos.x)>=P.pitchHalfW+BALL_R;
     const fraction=crossed?clamp((Math.sign(b.pos.x)*(P.pitchHalfW+BALL_R)-b.prevPos.x)/(b.pos.x-b.prevPos.x||1),0,1):1;
     const crossing=vlerp(b.prevPos,b.pos,fraction);
-    crossing.x=b.pos.x;
-    const g=checkGoal(crossing,previousZ+(b.z-previousZ)*fraction);
+    if(crossed)crossing.x=Math.sign(b.pos.x)*(P.pitchHalfW+BALL_R);
+    const lineZ=previousZ+(b.z-previousZ)*fraction;
+    const g=checkGoal(crossing,lineZ);
+    if(crossed){
+      b.pos=crossing;b.z=lineZ;
+      st.lineExit={time:st.time,pos:{...crossing},z:lineZ};
+    }
     if (PExt.outEnabled && crossed && !g) {
       const goalSide = Math.sign(b.pos.x);
       const outYSide = Math.sign(b.pos.y)||1; // 出たY方向の符号を保持
@@ -4063,8 +4099,7 @@ export function update(st: State, dt: number) {
           goalFrameIdx: frames.length - 1,
         });
       }
-      st.koSide = g;  // Fixed: scoring team's opponent gets kickoff
-      st.goalHold=2;
+      afterGoal(st,g);
       return;
     }
   } else {
@@ -4205,8 +4240,7 @@ export function update(st: State, dt: number) {
             goalFrameIdx: dribFrames.length - 1,
           });
         }
-        st.koSide = g;
-        st.goalHold=2;
+        afterGoal(st,g);
         return;
       }
       

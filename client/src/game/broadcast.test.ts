@@ -30,3 +30,33 @@ it("holds the goal, replays the actual shot, and only then allows kickoff",()=>{
   expect(s.scoreBlue).toBe(1);
   expect(s.time).toBe(clock);
 });
+
+for(const side of [-1,1]){
+  it("restarts at centre with the conceding team after a goal at end "+side,()=>{
+    const s=mkState(),show=createBroadcast(update);
+    Object.assign(s,{time:1,kickoffReady:false,matchPhase:"play",scenarioActiveIdxs:new Set()});
+    Object.assign(s.ball,{pos:{x:side*52.2,y:3.50},vel:{x:side*32,y:0},shot:true,z:0,vz:0,
+      owner:null,free:true,kickActive:true,lastKickTime:1,kickTeam:-side,lastTouchTeam:-side,
+      kickKind:"SHOT",lastKickerIdx:side===1?9:20});
+    show.advance(s,1/60,1);
+    expect(s.scoreBlue+s.scoreRed).toBe(1);
+    expect(show.playing).toBe(true);
+    show.toggle();
+    show.advance(s,1/60,1);
+    expect(s.setPieceRestart).toBeNull();
+    expect(s.kickoffReady).toBe(true);
+    expect(s.ball.pos.x).toBe(0);
+    expect(s.pl[s.ball.owner!].team).toBe(side);
+  });
+}
+it("distinguishes a post, a crossbar and a wide miss",()=>{
+  for(const [y,z] of [[3.72,0],[0,2.39],[4.1,0]]){
+    const s=mkState();
+    Object.assign(s,{time:1,kickoffReady:false,matchPhase:"play",scenarioActiveIdxs:new Set()});
+    Object.assign(s.ball,{pos:{x:52.2,y},vel:{x:32,y:0},shot:true,z,vz:0,owner:null,free:true,lastTouchTeam:-1});
+    update(s,1/540);
+    expect(s.scoreBlue+s.scoreRed).toBe(0);
+    if(y>4)expect(s.setPieceRestart?.kind).toBe("GOALKICK");
+    else expect(s.ball.vel.x<0).toBe(true);
+  }
+});

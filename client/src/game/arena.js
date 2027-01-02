@@ -58,14 +58,14 @@ export function createArena(canvas) {
   const lace=basic({map:net,transparent:true,side:T.DoubleSide,depthWrite:false});
   for(let s of [-1,1]){
     for(let q of [-1,1]){
-      block(white,s*52.5,1.22,q*3.66,.12,2.44,.12);
-      block(lace,s*53.5,1.22,q*3.66,2,2.44,.01);
+      block(white,s*52.5,1.25,q*3.72,.12,2.50,.12);
+      block(lace,s*53.5,1.25,q*3.72,2,2.50,.01);
       block(white,s*52.5,.76,q*34,.04,1.52,.04);
       block(basic({color:0xffac23}),s*52.7,1.38,q*34,.4,.28,.02);
     }
-    block(white,s*52.5,2.44,0,.12,.12,7.44);
-    block(lace,s*54.5,1.22,0,.01,2.44,7.32);
-    block(lace,s*53.5,2.44,0,2,.01,7.32);
+    block(white,s*52.5,2.50,0,.12,.12,7.56);
+    block(lace,s*54.5,1.25,0,.01,2.50,7.44);
+    block(lace,s*53.5,2.50,0,2,.01,7.44);
   }
   // Rounded stadium tiers, with separate fascia, concourse and roof.
   function edge(t,r,y){
@@ -125,13 +125,13 @@ export function createArena(canvas) {
   });
   const shadows=new T.InstancedMesh(new T.PlaneGeometry(),basic({map:shadowMap,transparent:true,depthWrite:false}),60);
   for(const m of [bodies,segments,shadows]){scene.add(m);m.frustumCulled=false;m.instanceMatrix.setUsage(T.DynamicDrawUsage)}
-  const ballGeo=new T.IcosahedronGeometry(.134,2);
+  const ballGeo=new T.IcosahedronGeometry(.11,2);
   const ball=mesh(ballGeo,new T.MeshLambertMaterial({color:0xffffff}),0,.12,0);
   const patch=new T.MeshLambertMaterial({color:0x102039});
   for(let i=0;i<12;i++){
-    const p=new T.Mesh(new T.CircleGeometry(.049,5),patch);
+    const p=new T.Mesh(new T.CircleGeometry(.04,5),patch);
     const y=1-(i+.5)/6,r=Math.sqrt(1-y*y);
-    p.position.set(r*Math.cos(i*2.4),y,r*Math.sin(i*2.4)).multiplyScalar(.135);
+    p.position.set(r*Math.cos(i*2.4),y,r*Math.sin(i*2.4)).multiplyScalar(.111);
     p.lookAt(p.position.clone().multiplyScalar(2));ball.add(p);
   }
   // Preserve a limited range of shade steps on both renderers.
@@ -390,7 +390,7 @@ export function createArena(canvas) {
       bx+=(p.pos.x+.35*d.x-.15*side*d.y-bx)*settle;
       by+=(p.pos.y+.35*d.y+.15*side*d.x-by)*settle;
     }
-    ball.position.set(bx,.123+Math.max(0,b.z||0),-by);
+    ball.position.set(bx,.11+Math.max(0,b.z||0),-by);
     ball.rotation.x-=dt*b.vel.y*8;ball.rotation.z-=dt*b.vel.x*8;
     shade(bx,-by,.34,0);
     for(const batch of [bodies,segments,shadows]){

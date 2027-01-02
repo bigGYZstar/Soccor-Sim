@@ -408,6 +408,7 @@ export interface State {
   koSide: number;
   kickoffReady: boolean;   // Whether kickoff is waiting to be taken
   goalHold?: number; // Pitch seconds remaining before the restart
+  lineExit?:{time:number;pos:V;z:number};
   kickoffCountdown: number; // Countdown before kickoff is taken
   trail: Trail | null;
   flash: number;
